@@ -1,0 +1,656 @@
+#include "ui/Dialogs.h"
+
+#include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QLabel>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QTableWidget>
+#include <QVBoxLayout>
+#include <QWheelEvent>
+#include <algorithm>
+#include <cmath>
+
+FormDialog::FormDialog(const QString &title, QWidget *parent) : QDialog(parent)
+{
+    setWindowTitle(title);
+    auto *outer = new QVBoxLayout(this);
+    outer->setSpacing(12);
+    m_body = new QVBoxLayout;
+    m_form = new QFormLayout;
+    m_form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    m_body->addLayout(m_form);
+    outer->addLayout(m_body);
+
+    m_error = makeLabel();
+    m_error->setWordWrap(true);
+    QPalette p = m_error->palette();
+    p.setColor(QPalette::WindowText, Theme::of(this).negative);
+    m_error->setPalette(p);
+    m_error->hide();
+    outer->addWidget(m_error);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    outer->addWidget(buttons);
+    setMinimumWidth(420);
+}
+
+void FormDialog::accept()
+{
+    const QString text = problem();
+    if (text.isEmpty()) {
+        QDialog::accept();
+        return;
+    }
+    m_error->setText(text);
+    m_error->show();
+}
+
+void fillCategories(QComboBox *combo, const std::vector<Category> &categories, Id selected)
+{
+    for (const auto &c : categories)
+        combo->addItem(c.name, c.id);
+    if (const int index = combo->findData(selected); index >= 0)
+        combo->setCurrentIndex(index);
+}
+
+namespace {
+
+QString expenseProblem(const QLineEdit *description, const MoneyEdit *amount)
+{
+    if (description->text().trimmed().isEmpty())
+        return QObject::tr("Enter a description.");
+    if (amount->cents() <= 0)
+        return QObject::tr("Enter an amount greater than zero.");
+    return {};
+}
+
+} // namespace
+
+// ---- Category ----
+
+CategoryDialog::CategoryDialog(const QString &title, const QString &name, Cents budget, const QString &budgetNote,
+                               QWidget *parent)
+    : FormDialog(title, parent), m_name(new QLineEdit(name)), m_budget(new MoneyEdit)
+{
+    m_budget->setCents(budget);
+    m_form->addRow(tr("&Name"), m_name);
+    m_form->addRow(tr("Monthly &budget"), m_budget);
+    m_form->addRow(makeMuted(budgetNote));
+}
+
+QString CategoryDialog::problem() const
+{
+    return m_name->text().trimmed().isEmpty() ? tr("Enter a category name.") : QString();
+}
+
+Id addCategoryWithDialog(QWidget *parent, Store &store, Month monthOnScreen)
+{
+    const Month from = std::min(monthOnScreen, store.currentMonth());
+    CategoryDialog dialog(QObject::tr("Add category"), {}, 0,
+                          QObject::tr("The budget applies from %1 on.").arg(from.label()), parent);
+    Id id = 0;
+    while (id == 0 && dialog.exec() == QDialog::Accepted)
+        guarded(parent, [&] { id = store.addCategory(dialog.name(), dialog.budget(), from); });
+    return id;
+}
+
+// ---- Expense ----
+
+ExpenseDialog::ExpenseDialog(const Expense &expense, const std::vector<Category> &categories, QWidget *parent)
+    : FormDialog(tr("Edit expense"), parent), m_expense(expense), m_category(new QComboBox),
+      m_description(new QLineEdit(expense.description)), m_amount(new MoneyEdit), m_date(new QDateEdit(expense.date))
+{
+    fillCategories(m_category, categories, expense.categoryId);
+    m_amount->setCents(expense.amount);
+    m_date->setCalendarPopup(true);
+    m_form->addRow(tr("&Category"), m_category);
+    m_form->addRow(tr("&Description"), m_description);
+    m_form->addRow(tr("&Amount"), m_amount);
+    m_form->addRow(tr("Da&te"), m_date);
+    if (expense.recurring)
+        m_form->addRow(makeMuted(tr("This changes only this one expense, not the recurring expense.")));
+}
+
+QString ExpenseDialog::problem() const { return expenseProblem(m_description, m_amount); }
+
+Expense ExpenseDialog::expense() const
+{
+    Expense e = m_expense;
+    e.categoryId = m_category->currentData().toLongLong();
+    e.description = m_description->text();
+    e.amount = m_amount->cents();
+    e.date = m_date->date();
+    return e;
+}
+
+// ---- Recurring expense ----
+
+RecurringDialog::RecurringDialog(const RecurringExpense &recurring, const std::vector<Category> &categories,
+                                 const QString &note, QWidget *parent)
+    : FormDialog(recurring.id ? tr("Edit recurring expense") : tr("Add recurring expense"), parent),
+      m_recurring(recurring), m_category(new QComboBox), m_description(new QLineEdit(recurring.description)),
+      m_amount(new MoneyEdit), m_day(new QSpinBox)
+{
+    fillCategories(m_category, categories, recurring.categoryId);
+    m_amount->setCents(recurring.amount);
+    m_day->setRange(1, 31);
+    m_day->setValue(recurring.day);
+    m_day->setToolTip(tr("In shorter months, the last day is used."));
+    m_form->addRow(tr("&Category"), m_category);
+    m_form->addRow(tr("&Description"), m_description);
+    m_form->addRow(tr("&Amount"), m_amount);
+    m_form->addRow(tr("Da&y of the month"), m_day);
+    m_form->addRow(makeMuted(note));
+}
+
+QString RecurringDialog::problem() const { return expenseProblem(m_description, m_amount); }
+
+RecurringExpense RecurringDialog::recurring() const
+{
+    RecurringExpense r = m_recurring;
+    r.categoryId = m_category->currentData().toLongLong();
+    r.description = m_description->text();
+    r.amount = m_amount->cents();
+    r.day = m_day->value();
+    return r;
+}
+
+// ---- Income ----
+
+namespace {
+
+enum ItemColumn { NameColumn, KindColumn, AmountColumn, UnitColumn };
+
+// Inside a scrolling table, the wheel should scroll rather than change a value.
+class ItemCombo : public QComboBox
+{
+protected:
+    void wheelEvent(QWheelEvent *event) override { event->ignore(); }
+};
+
+class ItemAmount : public NumberEdit
+{
+public:
+    ItemAmount() : NumberEdit(nullptr)
+    {
+        setButtonSymbols(QAbstractSpinBox::NoButtons);
+        setAlignment(Qt::AlignRight);
+        setGroupSeparatorShown(true);
+        setMinimumWidth(110);
+    }
+    void setUnit(PayItem::Unit unit)
+    {
+        const bool percent = unit == PayItem::Unit::PercentOfPay;
+        setPrefix(percent ? QString() : QStringLiteral("$"));
+        setSuffix(percent ? QStringLiteral("%") : QString());
+        setDecimals(percent ? 3 : 2);
+        setMaximum(percent ? 100 : 9'999'999.99);
+    }
+
+protected:
+    void wheelEvent(QWheelEvent *event) override { event->ignore(); }
+};
+
+} // namespace
+
+// How one tax on an income is found: the default for its type, an amount the user enters, or none.
+// None is stored as an entered tax of 0%.
+class TaxEdit : public QWidget
+{
+public:
+    explicit TaxEdit(const std::optional<FixedTax> &tax) : m_how(new ItemCombo), m_amount(new ItemAmount)
+    {
+        auto *row = new QHBoxLayout(this);
+        row->setContentsMargins(0, 0, 0, 0);
+        m_how->addItems({QString(), QString(), QString(), QString(), tr("None")}); // 0, 1 + PayItem::Unit, NoTax
+        row->addWidget(m_how, 1);
+        row->addWidget(m_amount);
+        if (tax && tax->amount == 0 && tax->percent == 0) {
+            m_how->setCurrentIndex(NoTax);
+        } else if (tax) {
+            m_how->setCurrentIndex(1 + int(tax->unit));
+            m_amount->setUnit(tax->unit);
+            m_amount->setValue(tax->unit == PayItem::Unit::PercentOfPay ? tax->percent : double(tax->amount) / 100);
+        }
+        m_amount->setVisible(isEntered(m_how->currentIndex()));
+        connect(m_how, &QComboBox::currentIndexChanged, this, [this](int index) {
+            m_amount->setVisible(isEntered(index));
+            if (isEntered(index))
+                m_amount->setUnit(PayItem::Unit(index - 1));
+        });
+    }
+    // Without a default tax, the first choice already means none, so the last one is left out.
+    void setTexts(const QString &defaultTax, const QString &perPaycheck)
+    {
+        const QString notEntered = defaultTax.isEmpty() ? tr("None") : defaultTax;
+        if (defaultTax.isEmpty() && m_how->count() > NoTax) {
+            if (m_how->currentIndex() == NoTax)
+                m_how->setCurrentIndex(0);
+            m_how->removeItem(NoTax);
+        } else if (!defaultTax.isEmpty() && m_how->count() == NoTax) {
+            m_how->addItem(tr("None"));
+        }
+        const QString texts[] = {notEntered, perPaycheck, tr("Amount per year"), tr("Percent of taxable pay")};
+        for (int i = 0; i < 4; ++i)
+            m_how->setItemText(i, texts[i]);
+    }
+    std::optional<FixedTax> tax() const
+    {
+        if (m_how->currentIndex() <= 0)
+            return std::nullopt;
+        if (m_how->currentIndex() == NoTax)
+            return FixedTax{PayItem::Unit::PercentOfPay, 0, 0};
+        FixedTax tax;
+        tax.unit = PayItem::Unit(m_how->currentIndex() - 1);
+        if (tax.unit == PayItem::Unit::PercentOfPay)
+            tax.percent = m_amount->value();
+        else
+            tax.amount = std::llround(m_amount->value() * 100);
+        return tax;
+    }
+    QComboBox *how() const { return m_how; }
+    QDoubleSpinBox *amount() const { return m_amount; }
+
+private:
+    static constexpr int NoTax = 4;
+    static bool isEntered(int index) { return index > 0 && index < NoTax; }
+    ItemCombo *m_how;
+    ItemAmount *m_amount;
+};
+
+QStringList incomeKindNames()
+{
+    return {QObject::tr("Job"), QObject::tr("Social Security"), QObject::tr("IRA"), QObject::tr("Other")};
+}
+
+IncomeDialog::IncomeDialog(const IncomeSource &source, const QStringList &people, double defaultStateRate,
+                           Month month, QWidget *parent)
+    : FormDialog(source.id ? tr("Edit income") : tr("Add income"), parent), m_source(source),
+      m_defaultStateRate(defaultStateRate)
+{
+    m_kind = new QComboBox;
+    m_kind->addItems(incomeKindNames());
+    m_kind->setCurrentIndex(int(source.kind));
+    m_name = new QLineEdit(source.name);
+    m_person = new QComboBox;
+    m_person->setEditable(true);
+    m_person->addItems(people);
+    m_person->setCurrentText(source.person);
+    m_salary = new MoneyEdit;
+    m_salary->setCents(source.isSocialSecurity() ? proportion(source.salary, 1, 12) : source.salary);
+    m_salaryLabel = new QLabel;
+    m_salaryLabel->setBuddy(m_salary);
+    m_form->addRow(tr("&Type"), m_kind);
+    m_form->addRow(tr("&Name"), m_name);
+    m_form->addRow(tr("&Person"), m_person);
+    m_form->addRow(m_salaryLabel, m_salary);
+    m_paychecks = new QComboBox;
+    m_paychecks->addItem(tr("Every week"), 52);
+    m_paychecks->addItem(tr("Every two weeks"), 26);
+    m_paychecks->addItem(tr("Twice a month"), 24);
+    m_paychecks->addItem(tr("Once a month"), 12);
+    m_paychecks->setCurrentIndex(std::max(0, m_paychecks->findData(source.paychecks)));
+    m_form->addRow(tr("Pai&d"), m_paychecks);
+
+    const auto monthRow = [&](const QString &label, const std::optional<Month> &value, QCheckBox *&check,
+                              MonthEdit *&edit) {
+        check = new QCheckBox(label);
+        check->setChecked(value.has_value());
+        edit = new MonthEdit(value.value_or(month));
+        edit->setEnabled(value.has_value());
+        connect(check, &QCheckBox::toggled, edit, &QWidget::setEnabled);
+        m_form->addRow(check, edit);
+    };
+    monthRow(tr("&Starts in"), source.start, m_hasStart, m_start);
+    monthRow(tr("&Ends after"), source.end, m_hasEnd, m_end);
+
+    m_federal = new TaxEdit(source.federalTax);
+    m_state = new TaxEdit(source.stateTax);
+    m_form->addRow(tr("&Federal tax"), m_federal);
+    m_form->addRow(tr("State ta&x"), m_state);
+    m_taxNote = makeMuted();
+    m_taxNote->setWordWrap(true);
+    m_form->addRow(m_taxNote);
+
+    m_changesBox = new QGroupBox;
+    auto *cLayout = new QVBoxLayout(m_changesBox);
+    m_changes = makeTable({tr("From"), QString()}, 0, 1);
+    m_changes->setFixedHeight(120);
+    cLayout->addWidget(m_changes);
+    auto *row = new QHBoxLayout;
+    auto *changeMonth = new MonthEdit(month);
+    m_newSalary = new MoneyEdit;
+    auto *add = new QPushButton(tr("Add change"));
+    auto *remove = new QPushButton(tr("Remove"));
+    add->setAutoDefault(false);
+    remove->setAutoDefault(false);
+    row->addWidget(changeMonth);
+    row->addWidget(m_newSalary, 1);
+    row->addWidget(add);
+    row->addWidget(remove);
+    cLayout->addLayout(row);
+    m_form->addRow(m_changesBox);
+    m_body->setDirection(QBoxLayout::LeftToRight);
+    m_body->addSpacing(8);
+    m_body->addWidget(buildItems(), 1);
+    setMinimumWidth(0); // two columns: let the layout set the minimum
+    resize(sizeHint().expandedTo({1060, 600}));
+
+    connect(add, &QPushButton::clicked, this, [=, this] {
+        const Month from = changeMonth->monthValue();
+        std::erase_if(m_source.changes, [&](const SalaryChange &c) { return c.from == from; });
+        m_source.changes.push_back({from, m_newSalary->cents() * perYear()});
+        std::sort(m_source.changes.begin(), m_source.changes.end(),
+                  [](const auto &a, const auto &b) { return a.from < b.from; });
+        m_newSalary->setCents(0);
+        showChanges();
+    });
+    connect(remove, &QPushButton::clicked, this, [this] {
+        const int r = m_changes->currentRow();
+        if (r >= 0)
+            m_source.changes.erase(m_source.changes.begin() + r);
+        showChanges();
+    });
+
+    connect(m_kind, &QComboBox::currentIndexChanged, this, &IncomeDialog::showKind);
+    connect(m_salary, &QDoubleSpinBox::valueChanged, this, &IncomeDialog::showPaycheck);
+    connect(m_paychecks, &QComboBox::currentIndexChanged, this, &IncomeDialog::showPaycheck);
+    for (auto *tax : {m_federal, m_state}) {
+        connect(tax->how(), &QComboBox::currentIndexChanged, this, &IncomeDialog::showPaycheck);
+        connect(tax->amount(), &QDoubleSpinBox::valueChanged, this, &IncomeDialog::showPaycheck);
+    }
+    showKind();
+}
+
+IncomeSource::Kind IncomeDialog::kind() const
+{
+    return IncomeSource::Kind(m_kind->currentIndex());
+}
+
+bool IncomeDialog::isSocialSecurity() const
+{
+    return kind() == IncomeSource::Kind::SocialSecurity;
+}
+
+// The amounts typed are monthly for Social Security, which is quoted that way, and yearly for the rest.
+int IncomeDialog::perYear() const
+{
+    return isSocialSecurity() ? 12 : 1;
+}
+
+void IncomeDialog::showKind()
+{
+    const bool benefit = isSocialSecurity();
+    const bool job = kind() == IncomeSource::Kind::Job;
+    const bool ira = kind() == IncomeSource::Kind::Ira;
+    m_name->setPlaceholderText(job ? tr("For example, Acme Corp")
+                               : benefit ? tr("For example, Alex's Social Security")
+                               : ira ? tr("For example, Alex's IRA")
+                                     : tr("For example, Pension"));
+    m_person->lineEdit()->setPlaceholderText(job ? tr("Who earns it (optional)") : tr("Who receives it (optional)"));
+    m_person->setToolTip(job ? tr("Give jobs held by one person the same name, so the Social Security "
+                                  "limit applies to their combined pay.")
+                             : QString());
+    m_salaryLabel->setText(benefit ? tr("Monthly &benefit") : ira ? tr("Yearly &withdrawals") : tr("Yearly &gross income"));
+    m_form->setRowVisible(m_paychecks, !benefit);
+    const QString each = job ? tr("Amount per paycheck") : benefit ? tr("Amount per month") : tr("Amount per payment");
+    m_federal->setTexts(tr("Calculated"), each);
+    m_state->setTexts(benefit ? QString() : tr("Tax settings rate (%1%)").arg(m_defaultStateRate), each);
+    m_taxNote->setText(benefit
+        ? tr("Enter the federal tax you have withheld, leave it calculated from the taxable part of your "
+             "benefits, or choose None if your income is too low for them to be taxed. Most states don't tax Social Security; enter the state tax if yours does.")
+        : !job
+        ? tr("Taxed as ordinary income, with no Social Security or Medicare tax. Enter the federal and state tax "
+             "if you know them, or choose None if it isn't taxed.")
+        : tr("Enter the federal and state tax from your pay stub, or leave them calculated. Income with its "
+             "own federal amount is left out of the federal calculation."));
+    m_changesBox->setTitle(job ? tr("Salary changes") : benefit ? tr("Benefit changes") : tr("Amount changes"));
+    m_changes->setHorizontalHeaderLabels({tr("From"), job ? tr("Yearly salary") : benefit ? tr("Monthly benefit") : tr("Yearly amount")});
+    m_itemsNote->setText(benefit
+        ? tr("Such as Medicare premiums taken from your benefit, as after-tax deductions.")
+        : !job
+        ? tr("Anything taken out before you're paid. Enter federal and state income tax at the left, or leave "
+             "them calculated.")
+        : tr("Copy these from the employee column of a pay stub. Leave out what your employer pays, and "
+             "Social Security and Medicare, which are calculated. Enter federal and state income tax at "
+             "the left, or leave them calculated."));
+    showChanges();
+    showPaycheck();
+}
+
+QWidget *IncomeDialog::buildItems()
+{
+    auto *box = new QGroupBox(tr("Deductions and other taxes"));
+    auto *layout = new QVBoxLayout(box);
+    m_items = makeTable({tr("Name"), tr("Type"), tr("Amount"), QString()}, NameColumn, UnitColumn + 1);
+    m_items->setMinimumSize(620, 380);
+    m_items->verticalHeader()->setDefaultSectionSize(34);
+    m_items->setAlternatingRowColors(false);
+    layout->addWidget(m_items, 1);
+
+    auto *row = new QHBoxLayout;
+    auto *add = new QPushButton(tr("Add deduction or tax"));
+    auto *remove = new QPushButton(tr("Remove"));
+    add->setAutoDefault(false);
+    remove->setAutoDefault(false);
+    row->addWidget(add);
+    row->addWidget(remove);
+    row->addStretch();
+    layout->addLayout(row);
+    m_paycheck = makeLabel();
+    m_paycheck->setWordWrap(true);
+    layout->addWidget(m_paycheck);
+    m_itemsNote = makeMuted();
+    m_itemsNote->setWordWrap(true);
+    layout->addWidget(m_itemsNote);
+
+    connect(add, &QPushButton::clicked, this, [this] {
+        addItemRow({});
+        m_items->scrollToBottom();
+        m_items->cellWidget(m_items->rowCount() - 1, NameColumn)->setFocus();
+    });
+    connect(remove, &QPushButton::clicked, this, [this] {
+        // The row being typed in, else the selected one.
+        int target = m_items->currentRow();
+        for (int r = 0; r < m_items->rowCount(); ++r) {
+            for (int c = 0; c < m_items->columnCount(); ++c) {
+                if (m_items->cellWidget(r, c) == m_items->property("lastEdited").value<QWidget *>())
+                    target = r;
+            }
+        }
+        m_items->setProperty("lastEdited", {});
+        if (target >= 0)
+            m_items->removeRow(target);
+        showPaycheck();
+    });
+    // The button takes focus when clicked, so remember where it was.
+    connect(qApp, &QApplication::focusChanged, m_items, [this](QWidget *old) {
+        if (old && m_items->isAncestorOf(old))
+            m_items->setProperty("lastEdited", QVariant::fromValue(old));
+    });
+    for (const auto &item : m_source.items)
+        addItemRow(item);
+    return box;
+}
+
+void IncomeDialog::addItemRow(const PayItem &item)
+{
+    const int row = m_items->rowCount();
+    m_items->insertRow(row);
+
+    auto *name = new QLineEdit(item.name);
+    name->setPlaceholderText(tr("Name on your pay stub"));
+    auto *kind = new ItemCombo; // PayItem::Kind order
+    const std::pair<QString, QString> kinds[] = {
+        {tr("Pre-tax"), tr("Health, dental, vision, HSA, FSA. Taken out before all taxes.")},
+        {tr("Pre-tax 401(k)"), tr("401(k), 403(b) and similar. Taken out before income taxes; Social Security and Medicare still apply.")},
+        {tr("After-tax"), tr("Taken out after taxes, such as disability, legal or critical illness insurance.")},
+        {tr("Tax"), tr("A payroll tax the app doesn't calculate, such as state family and medical leave.")}};
+    for (const auto &[text, tip] : kinds) {
+        kind->addItem(text);
+        kind->setItemData(kind->count() - 1, tip, Qt::ToolTipRole);
+    }
+    kind->setCurrentIndex(int(item.kind));
+    const auto showTip = [kind] { kind->setToolTip(kind->currentData(Qt::ToolTipRole).toString()); };
+    showTip();
+    auto *amount = new ItemAmount;
+    amount->setUnit(item.unit);
+    amount->setValue(item.unit == PayItem::Unit::PercentOfPay ? item.percent : double(item.amount) / 100);
+    auto *unit = new ItemCombo; // PayItem::Unit order
+    unit->addItems({tr("per paycheck"), tr("per year"), tr("% of pay")});
+    unit->setCurrentIndex(int(item.unit));
+
+    m_items->setCellWidget(row, NameColumn, name);
+    m_items->setCellWidget(row, KindColumn, kind);
+    m_items->setCellWidget(row, AmountColumn, amount);
+    m_items->setCellWidget(row, UnitColumn, unit);
+
+    connect(kind, &QComboBox::currentIndexChanged, this, [this, showTip] {
+        showTip();
+        showPaycheck();
+    });
+    connect(amount, &QDoubleSpinBox::valueChanged, this, &IncomeDialog::showPaycheck);
+    connect(unit, &QComboBox::currentIndexChanged, this, [this, amount](int index) {
+        amount->setUnit(PayItem::Unit(index));
+        showPaycheck();
+    });
+}
+
+PayItem IncomeDialog::itemAt(int row) const
+{
+    const auto combo = [&](int column) { return static_cast<QComboBox *>(m_items->cellWidget(row, column))->currentIndex(); };
+    PayItem item;
+    item.name = static_cast<QLineEdit *>(m_items->cellWidget(row, NameColumn))->text().trimmed();
+    item.kind = PayItem::Kind(combo(KindColumn));
+    item.unit = PayItem::Unit(combo(UnitColumn));
+    const double value = static_cast<QDoubleSpinBox *>(m_items->cellWidget(row, AmountColumn))->value();
+    if (item.unit == PayItem::Unit::PercentOfPay)
+        item.percent = value;
+    else
+        item.amount = std::llround(value * 100);
+    return item;
+}
+
+// Figures to compare with a pay stub.
+void IncomeDialog::showPaycheck()
+{
+    const IncomeSource s = source();
+    const auto each = [&](Cents yearly) { return formatMoney(proportion(yearly, 1, s.paychecks)); };
+    QString text = (s.isJob() ? tr("Each paycheck: %1 gross, %2 pre-tax, %3 after-tax, %4 other taxes")
+                              : tr("Each payment: %1 gross, %2 pre-tax, %3 after-tax, %4 other taxes"))
+                       .arg(each(s.salary), each(s.yearlyPreTax(s.salary)),
+                            each(s.yearly(PayItem::Kind::AfterTax, s.salary)),
+                            each(s.yearly(PayItem::Kind::Tax, s.salary)));
+    if (s.federalTax)
+        text += tr(", %1 federal tax").arg(each(s.yearly(*s.federalTax, s.salary)));
+    if (s.stateTax)
+        text += tr(", %1 state tax").arg(each(s.yearly(*s.stateTax, s.salary)));
+    m_paycheck->setText(text);
+}
+
+void IncomeDialog::showChanges()
+{
+    m_changes->setRowCount(int(m_source.changes.size()));
+    for (int r = 0; r < m_changes->rowCount(); ++r) {
+        const auto &change = m_source.changes[std::size_t(r)];
+        m_changes->setItem(r, 0, textItem(change.from.label()));
+        m_changes->setItem(r, 1, moneyItem(this, proportion(change.salary, 1, perYear())));
+    }
+}
+
+QString IncomeDialog::problem() const
+{
+    if (m_name->text().trimmed().isEmpty())
+        return tr("Enter a name for this income.");
+    if (m_hasStart->isChecked() && m_hasEnd->isChecked() && m_end->monthValue() < m_start->monthValue())
+        return tr("The end month is before the start month.");
+    if (m_newSalary->cents() > 0)
+        return kind() == IncomeSource::Kind::Job ? tr("Press \"Add change\" to add the new salary, or clear it.")
+             : isSocialSecurity() ? tr("Press \"Add change\" to add the new benefit, or clear it.")
+                                  : tr("Press \"Add change\" to add the new amount, or clear it.");
+    const auto s = source();
+    if (std::any_of(s.items.begin(), s.items.end(), [](const PayItem &i) { return i.name.isEmpty(); }))
+        return tr("Enter a name for each deduction and tax.");
+    Cents taken = s.yearlyPreTax(s.salary) + s.yearly(PayItem::Kind::AfterTax, s.salary)
+        + s.yearly(PayItem::Kind::Tax, s.salary);
+    for (const auto &tax : {s.federalTax, s.stateTax})
+        taken += tax ? s.yearly(*tax, s.salary) : 0;
+    if (taken > s.salary)
+        return s.isSocialSecurity() ? tr("The deductions and taxes add up to more than the benefit.")
+                                    : tr("The deductions and taxes add up to more than the yearly gross income.");
+    return {};
+}
+
+IncomeSource IncomeDialog::source() const
+{
+    IncomeSource s = m_source;
+    s.kind = kind();
+    s.name = m_name->text();
+    s.person = m_person->currentText();
+    s.salary = m_salary->cents() * perYear();
+    s.paychecks = isSocialSecurity() ? 12 : m_paychecks->currentData().toInt();
+    s.items.clear();
+    for (int r = 0; r < m_items->rowCount(); ++r) {
+        const PayItem item = itemAt(r);
+        if (!item.name.isEmpty() || item.amount > 0 || item.percent > 0) // skip rows left blank
+            s.items.push_back(item);
+    }
+    s.start = m_hasStart->isChecked() ? std::optional(m_start->monthValue()) : std::nullopt;
+    s.end = m_hasEnd->isChecked() ? std::optional(m_end->monthValue()) : std::nullopt;
+    s.federalTax = m_federal->tax();
+    s.stateTax = m_state->tax();
+    return s;
+}
+
+// ---- Taxes ----
+
+TaxDialog::TaxDialog(int year, const TaxSettings &t, QWidget *parent)
+    : FormDialog(tr("Tax settings for %1").arg(year), parent), m_status(new QComboBox), m_stateRate(new PercentEdit)
+{
+    m_status->addItems({tr("Single"), tr("Married filing jointly"), tr("Married filing separately"),
+                        tr("Head of household")}); // FilingStatus order
+    m_status->setCurrentIndex(int(t.status));
+    m_stateRate->setValue(t.stateRate);
+    m_form->addRow(tr("&Filing status"), m_status);
+    m_form->addRow(tr("State income tax &rate"), m_stateRate);
+    m_form->addRow(makeMuted(tr("These carry over to later years until you change them there.")));
+
+    auto *box = new QGroupBox(tr("Use my own yearly figure"));
+    auto *form = new QFormLayout(box);
+    const auto overrideRow = [&](const QString &label, const std::optional<Cents> &value) {
+        auto *edit = new QLineEdit(value ? formatMoney(*value) : QString());
+        edit->setPlaceholderText(tr("Calculated"));
+        edit->setAlignment(Qt::AlignRight);
+        form->addRow(label, edit);
+        return edit;
+    };
+    m_federal = overrideRow(tr("Federal taxes"), t.federalOverride);
+    m_fica = overrideRow(tr("Social Security and Medicare"), t.ficaOverride);
+    m_state = overrideRow(tr("State tax"), t.stateOverride);
+    form->addRow(makeMuted(tr("For credits or itemizing. Applies to %1 only, and replaces the tax entered on "
+                              "each income too. Leave blank to use the calculated and entered amounts.").arg(year)));
+    m_body->addWidget(box);
+}
+
+QString TaxDialog::problem() const
+{
+    for (const auto *edit : {m_federal, m_fica, m_state}) {
+        if (!edit->text().trimmed().isEmpty() && !parseMoney(edit->text()))
+            return tr("\"%1\" isn't an amount. Enter one like 1,234.56, or leave it blank.").arg(edit->text());
+    }
+    return {};
+}
+
+TaxSettings TaxDialog::settings() const
+{
+    return {FilingStatus(m_status->currentIndex()), m_stateRate->value(), parseMoney(m_federal->text()),
+            parseMoney(m_fica->text()), parseMoney(m_state->text())};
+}
