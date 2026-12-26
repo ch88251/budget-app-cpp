@@ -440,6 +440,7 @@ private slots:
         QVERIFY(kind);
         for (const auto &[text, value, label] :
              {std::tuple{"IRA", IncomeSource::Kind::Ira, "Yearly &withdrawals"},
+              std::tuple{"401K", IncomeSource::Kind::Retirement401k, "Yearly &withdrawals"},
               std::tuple{"Other", IncomeSource::Kind::Other, "Yearly &gross income"}}) {
             QVERIFY(kind->findText(text) >= 0);
             kind->setCurrentText(text);
@@ -447,7 +448,11 @@ private slots:
             QCOMPARE(d.source().salary, 2400000);
             QVERIFY(hasLabel(d, label));
             QVERIFY(hasLabel(d, "Each payment: $2,000.00 gross, $0.00 pre-tax, $0.00 after-tax, $0.00 other taxes"));
-            shot(d, value == IncomeSource::Kind::Ira ? "income-dialog-ira" : "income-dialog-other");
+            shot(d, value == IncomeSource::Kind::Ira              ? "income-dialog-ira"
+                    : value == IncomeSource::Kind::Retirement401k ? "income-dialog-401k"
+                                                                  : "income-dialog-other");
+            IncomeDialog again(d.source(), {}, 5, Month(2026, 1), nullptr);
+            QCOMPARE(again.source().kind, value);
         }
         d.accept();
         QVERIFY(!d.isVisible());

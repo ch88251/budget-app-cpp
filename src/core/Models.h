@@ -53,6 +53,7 @@ struct IncomeSource
         SocialSecurity = 1, // paid monthly; no Social Security or Medicare tax, and only partly taxable
         Ira = 2, // withdrawals: taxed as income, but no Social Security or Medicare tax
         Other = 3, // such as a pension, interest or rent; taxed like Ira
+        Retirement401k = 4, // withdrawals, taxed like Ira
     };
 
     Id id = 0;

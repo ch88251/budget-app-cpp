@@ -268,7 +268,8 @@ private:
 
 QStringList incomeKindNames()
 {
-    return {QObject::tr("Job"), QObject::tr("Social Security"), QObject::tr("IRA"), QObject::tr("Other")};
+    return {QObject::tr("Job"), QObject::tr("Social Security"), QObject::tr("IRA"), QObject::tr("Other"),
+            QObject::tr("401K")};
 }
 
 IncomeDialog::IncomeDialog(const IncomeSource &source, const QStringList &people, double defaultStateRate,
@@ -277,8 +278,10 @@ IncomeDialog::IncomeDialog(const IncomeSource &source, const QStringList &people
       m_defaultStateRate(defaultStateRate)
 {
     m_kind = new QComboBox;
-    m_kind->addItems(incomeKindNames());
-    m_kind->setCurrentIndex(int(source.kind));
+    using Kind = IncomeSource::Kind;
+    for (const auto k : {Kind::Job, Kind::SocialSecurity, Kind::Ira, Kind::Retirement401k, Kind::Other})
+        m_kind->addItem(incomeKindNames().value(int(k)), int(k));
+    m_kind->setCurrentIndex(m_kind->findData(int(source.kind)));
     m_name = new QLineEdit(source.name);
     m_person = new QComboBox;
     m_person->setEditable(true);
@@ -372,7 +375,7 @@ IncomeDialog::IncomeDialog(const IncomeSource &source, const QStringList &people
 
 IncomeSource::Kind IncomeDialog::kind() const
 {
-    return IncomeSource::Kind(m_kind->currentIndex());
+    return IncomeSource::Kind(m_kind->currentData().toInt());
 }
 
 bool IncomeDialog::isSocialSecurity() const
@@ -391,15 +394,17 @@ void IncomeDialog::showKind()
     const bool benefit = isSocialSecurity();
     const bool job = kind() == IncomeSource::Kind::Job;
     const bool ira = kind() == IncomeSource::Kind::Ira;
+    const bool k401 = kind() == IncomeSource::Kind::Retirement401k;
     m_name->setPlaceholderText(job ? tr("For example, Acme Corp")
                                : benefit ? tr("For example, Alex's Social Security")
                                : ira ? tr("For example, Alex's IRA")
+                               : k401 ? tr("For example, Alex's 401K")
                                      : tr("For example, Pension"));
     m_person->lineEdit()->setPlaceholderText(job ? tr("Who earns it (optional)") : tr("Who receives it (optional)"));
     m_person->setToolTip(job ? tr("Give jobs held by one person the same name, so the Social Security "
                                   "limit applies to their combined pay.")
                              : QString());
-    m_salaryLabel->setText(benefit ? tr("Monthly &benefit") : ira ? tr("Yearly &withdrawals") : tr("Yearly &gross income"));
+    m_salaryLabel->setText(benefit ? tr("Monthly &benefit") : ira || k401 ? tr("Yearly &withdrawals") : tr("Yearly &gross income"));
     m_form->setRowVisible(m_paychecks, !benefit);
     const QString each = job ? tr("Amount per paycheck") : benefit ? tr("Amount per month") : tr("Amount per payment");
     m_federal->setTexts(tr("Calculated"), each);

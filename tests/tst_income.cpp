@@ -382,7 +382,7 @@ private slots:
         TaxSettings t;
         t.stateRate = 5;
         const auto wages = calculateIncome({job(6000000), job(2000000)}, t, 2026);
-        for (const auto kind : {IncomeSource::Kind::Ira, IncomeSource::Kind::Other}) {
+        for (const auto kind : {IncomeSource::Kind::Ira, IncomeSource::Kind::Other, IncomeSource::Kind::Retirement401k}) {
             auto source = job(2000000);
             source.kind = kind;
             const auto y = calculateIncome({job(6000000), source}, t, 2026);

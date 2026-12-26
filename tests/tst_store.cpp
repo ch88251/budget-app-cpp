@@ -76,7 +76,7 @@ private slots:
         QVERIFY(e.stateTax == s.stateTax);
         QCOMPARE(e.kind, IncomeSource::Kind::SocialSecurity);
         QCOMPARE(e.paychecks, 12); // Social Security is paid monthly
-        for (const auto kind : {IncomeSource::Kind::Ira, IncomeSource::Kind::Other}) {
+        for (const auto kind : {IncomeSource::Kind::Ira, IncomeSource::Kind::Other, IncomeSource::Kind::Retirement401k}) {
             s.kind = kind;
             b.saveIncomeSource(s);
             QCOMPARE(b.incomeSources()[0].kind, kind);
