@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/Report.h"
 #include "ui/Page.h"
 
 class QLabel;
@@ -21,7 +22,7 @@ private:
     void deleteCategory();
     int selectedIndex() const;
 
-    std::vector<Category> m_categories;
+    std::vector<CategoryLine> m_lines; // the table's rows, before the total
     QTableWidget *m_table;
     QPushButton *m_edit, *m_delete;
     QLabel *m_empty;

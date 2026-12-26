@@ -40,16 +40,23 @@ public:
     void saveTaxSettings(int year, const TaxSettings &settings);
 
     // Categories
-    std::vector<Category> categories() const;
-    Id addCategory(const QString &name, Cents budget, Month from);
+    std::vector<Category> categories() const; // by name, each followed by its subcategories
+    Id addCategory(const QString &name, Cents budget, Month from, Id parentId = 0);
     void renameCategory(Id id, const QString &name);
-    void deleteCategory(Id id); // with its expenses and recurring expenses
+    void moveCategory(Id id, Id parentId); // 0 = no longer a subcategory
+    // With its expenses and recurring expenses. Its subcategories stay, as categories of their own.
+    void deleteCategory(Id id);
+    // Counts, budgets and spending are each category's own, without its subcategories'.
     int expenseCount(Id categoryId) const;
     QHash<Id, Cents> budgets(Month month) const;
-    void setBudget(Id categoryId, Cents amount); // current month and later
+    std::vector<BudgetChange> budgetChanges(Id categoryId) const; // oldest first
+    // Sets the budget for the months from through last, or for every later month without a last.
+    // Months outside that range keep theirs.
+    void setBudget(Id categoryId, Cents amount, Month from, std::optional<Month> last = {});
 
     // Expenses
-    std::vector<Expense> expenses(Month month, Id categoryId = 0) const; // newest first; 0 = all
+    // Newest first. A category includes its subcategories; 0 = all.
+    std::vector<Expense> expenses(Month month, Id categoryId = 0) const;
     QHash<Id, Cents> spentByCategory(Month month) const;
     Id addExpense(const Expense &expense); // expense.recurring also starts a recurring expense
     void updateExpense(const Expense &expense);
@@ -72,6 +79,7 @@ private:
     void migrate();
     QSqlQuery run(const QString &sql, const QVariantList &values = {}) const;
     void transaction(const std::function<void()> &work);
+    void requireParent(Id parentId) const;
     QHash<Id, std::vector<Version>> recurringVersions() const;
     Id insertRecurring(const RecurringExpense &recurring);
     void insertVersion(Id id, Month from, const RecurringExpense &recurring);

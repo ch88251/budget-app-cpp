@@ -106,6 +106,8 @@ private slots:
                      "ON DELETE CASCADE, month TEXT NOT NULL, salary INTEGER NOT NULL, PRIMARY KEY (source_id, month))",
                      "INSERT INTO income_sources VALUES (7,'Job','Alex',9000000,500,0,300,20,1,'2026-03',NULL,4.0)",
                      "INSERT INTO salary_changes VALUES (7,'2026-09',9500000)",
+                     "CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE)",
+                     "INSERT INTO categories VALUES (3,'Food')",
                      "PRAGMA user_version = 1"})
                 QVERIFY2(q.exec(sql), qPrintable(q.lastError().text()));
         }
@@ -145,6 +147,8 @@ private slots:
                      "unit INTEGER, amount INTEGER, percent REAL)",
                      "INSERT INTO income_sources VALUES (1,'A','',100,NULL,NULL,NULL,24)",
                      "INSERT INTO income_sources VALUES (2,'B','',200,NULL,NULL,2.5,26)",
+                     "CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE)",
+                     "INSERT INTO categories VALUES (3,'Food')",
                      "PRAGMA user_version = 2"})
                 QVERIFY2(q.exec(sql), qPrintable(q.lastError().text()));
         }
@@ -156,6 +160,37 @@ private slots:
         QVERIFY(!s[0].stateTax && !s[0].federalTax);
         QVERIFY((s[1].stateTax == FixedTax{PayItem::Unit::PercentOfPay, 0, 2.5}));
         QVERIFY(QFile::exists(path + ".v2-backup"));
+        QCOMPARE(store.categories().at(0).name, "Food");
+        QCOMPARE(store.categories().at(0).parentId, 0);
+    }
+
+    void upgradesVersion3Files()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("v3.db");
+        {
+            auto db = QSqlDatabase::addDatabase("QSQLITE", "v3");
+            db.setDatabaseName(path);
+            QVERIFY(db.open());
+            QSqlQuery q(db);
+            for (const char *sql : {
+                     "CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE)",
+                     "CREATE TABLE category_budgets (category_id INTEGER NOT NULL REFERENCES categories(id) "
+                     "ON DELETE CASCADE, month TEXT NOT NULL, amount INTEGER NOT NULL, PRIMARY KEY (category_id, month))",
+                     "INSERT INTO categories VALUES (1,'Utilities'), (2,'Electric')",
+                     "INSERT INTO category_budgets VALUES (2,'2026-01',9000)",
+                     "PRAGMA user_version = 3"})
+                QVERIFY2(q.exec(sql), qPrintable(q.lastError().text()));
+        }
+        QSqlDatabase::removeDatabase("v3");
+        {
+            Store store(path, clock());
+            store.moveCategory(2, 1);
+        }
+        Store store(path, clock()); // opens again once upgraded
+        QCOMPARE(store.categories().at(1).fullName(), "Utilities: Electric");
+        QCOMPARE(store.budgets(Month(2026, 5)).value(2), 9000);
+        QVERIFY(QFile::exists(path + ".v3-backup"));
     }
 
     void taxSettingsCarryOver()
@@ -179,7 +214,7 @@ private slots:
     void budgetChangesKeepPastMonths()
     {
         const Id food = m_store->addCategory("Food", 50000, Month(2026, 2));
-        m_store->setBudget(food, 60000);
+        m_store->setBudget(food, 60000, Month(2026, 5));
         QVERIFY(!m_store->budgets(Month(2026, 1)).contains(food));
         QCOMPARE(m_store->budgets(Month(2026, 4)).value(food), 50000);
         QCOMPARE(m_store->budgets(Month(2026, 5)).value(food), 60000);
@@ -187,6 +222,47 @@ private slots:
         // Added while looking at a later month, it still starts now.
         const Id fun = m_store->addCategory("Fun", 100, Month(2027, 1));
         QCOMPARE(m_store->budgets(Month(2026, 5)).value(fun), 100);
+    }
+
+    void budgetsForSomeMonths()
+    {
+        const Id id = m_store->addCategory("Gifts", 100, Month(2026, 2));
+        const Id other = m_store->addCategory("Other", 7, Month(2026, 2));
+        const auto in = [&](int year, int month) { return m_store->budgets(Month(year, month)).value(id); };
+
+        // One month only, across a year end.
+        m_store->setBudget(id, 900, Month(2026, 12), Month(2026, 12));
+        QCOMPARE(in(2026, 11), 100);
+        QCOMPARE(in(2026, 12), 900);
+        QCOMPARE(in(2027, 1), 100);
+        QCOMPARE(m_store->budgetChanges(id).size(), 3);
+
+        // A range up to the next change leaves the later ones alone.
+        m_store->setBudget(id, 200, Month(2026, 6), Month(2026, 11));
+        QCOMPARE(in(2026, 5), 100);
+        QCOMPARE(in(2026, 11), 200);
+        QCOMPARE(in(2026, 12), 900);
+        QCOMPARE(in(2027, 1), 100);
+
+        // A range over a change: the month after it keeps its budget.
+        m_store->setBudget(id, 300, Month(2026, 11), Month(2027, 3));
+        QCOMPARE(in(2026, 10), 200);
+        QCOMPARE(in(2026, 12), 300);
+        QCOMPARE(in(2027, 4), 100);
+
+        // Every later month. Setting the budget it already had leaves no change behind.
+        m_store->setBudget(id, 100, Month(2026, 6));
+        QCOMPARE(in(2030, 1), 100);
+        QCOMPARE(m_store->budgetChanges(id).size(), 1);
+
+        // Before the category started.
+        m_store->setBudget(id, 50, Month(2025, 12), Month(2025, 12));
+        QCOMPARE(in(2025, 12), 50);
+        QCOMPARE(in(2026, 1), 0);
+        QCOMPARE(in(2026, 2), 100);
+
+        QCOMPARE(m_store->budgetChanges(other).size(), 1);
+        QVERIFY_THROWS_EXCEPTION(StoreError, m_store->setBudget(id, 1, Month(2026, 2), Month(2026, 1)));
     }
 
     void categoryNames()
@@ -197,6 +273,58 @@ private slots:
         QVERIFY_THROWS_EXCEPTION(StoreError, m_store->addCategory("  ", 0, m_store->currentMonth()));
         m_store->renameCategory(a, "FOOD");
         QCOMPARE(m_store->categories()[0].name, "FOOD");
+    }
+
+    void subcategories()
+    {
+        const Month may(2026, 5);
+        const Id water = m_store->addCategory("Water", 3000, may);
+        const Id zoo = m_store->addCategory("Zoo", 100, may);
+        const Id utilities = m_store->addCategory("utilities", 0, may);
+        const Id electric = m_store->addCategory("Electric", 9000, may, utilities);
+        m_store->moveCategory(water, utilities);
+        QStringList names;
+        for (const auto &c : m_store->categories())
+            names << c.fullName();
+        QCOMPARE(names, QStringList({"utilities", "utilities: Electric", "utilities: Water", "Zoo"}));
+
+        // One level only.
+        QVERIFY_THROWS_EXCEPTION(StoreError, m_store->addCategory("Night rate", 0, may, electric));
+        QVERIFY_THROWS_EXCEPTION(StoreError, m_store->moveCategory(zoo, electric));
+        QVERIFY_THROWS_EXCEPTION(StoreError, m_store->moveCategory(utilities, zoo));
+        QVERIFY_THROWS_EXCEPTION(StoreError, m_store->moveCategory(zoo, zoo));
+
+        m_store->addExpense({0, electric, {}, "bill", 8000, m_now, true});
+        m_store->addExpense({0, zoo, {}, "ticket", 50, m_now});
+        QCOMPARE(m_store->expenses(may, utilities).size(), 1);
+        QCOMPARE(m_store->expenses(may, electric).size(), 1);
+        QCOMPARE(m_store->expenses(may, water).size(), 0);
+        QCOMPARE(m_store->expenses(may, utilities)[0].categoryName, "utilities: Electric");
+        QCOMPARE(m_store->recurringExpenses()[0].categoryName, "utilities: Electric");
+
+        const auto lines = [&] {
+            return categoryLines(m_store->categories(), m_store->budgets(may), m_store->spentByCategory(may));
+        };
+        QCOMPARE(lines().size(), 4); // nothing outside the subcategories
+        QCOMPARE(lines()[0].budgeted, 12000);
+        QCOMPARE(lines()[0].spent, 8000);
+        m_store->addExpense({0, utilities, {}, "fee", 25, m_now});
+        QCOMPARE(lines().size(), 5);
+        QCOMPARE(lines()[0].spent, 8025);
+        QCOMPARE(lines()[3].kind, CategoryLine::Kind::Unassigned);
+        QCOMPARE(lines()[3].spent, 25);
+
+        const auto r = buildReport(*m_store, 2026); // May to December
+        QCOMPARE(r.total.budgeted, 8 * 12100);
+        QCOMPARE(r.categories[0].budgeted, 8 * 12000);
+        QCOMPARE(r.categories[1].budgeted, 8 * 9000);
+
+        // Deleting the category keeps its subcategories and what's in them.
+        m_store->deleteCategory(utilities);
+        QCOMPARE(m_store->categories().size(), 3);
+        QCOMPARE(m_store->categories()[0].fullName(), "Electric");
+        QCOMPARE(m_store->expenses(may).size(), 2);
+        QCOMPARE(m_store->recurringExpenses().size(), 1);
     }
 
     void deletingCategoryDeletesItsExpenses()

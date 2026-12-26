@@ -9,7 +9,7 @@
 
 namespace {
 
-constexpr int kSchemaVersion = 3;
+constexpr int kSchemaVersion = 4;
 
 const char *const kVersion1[] = {
     R"(CREATE TABLE income_sources (
@@ -109,6 +109,14 @@ const char *const kVersion3[] = {
     "UPDATE income_sources SET state_unit = 2, state_percent = state_rate WHERE state_rate IS NOT NULL",
     "ALTER TABLE income_sources DROP COLUMN state_rate",
 };
+
+// Adds subcategories.
+const char *const kVersion4[] = {
+    "ALTER TABLE categories ADD COLUMN parent_id INTEGER REFERENCES categories(id) ON DELETE SET NULL",
+};
+
+// Category::fullName() for a category c joined to its parent p.
+#define FULL_NAME "coalesce(p.name || ': ', '') || c.name"
 
 QString iso(QDate date) { return date.toString(Qt::ISODate); }
 
@@ -226,7 +234,11 @@ void Store::migrate()
             for (const char *sql : kVersion2)
                 run(QString::fromUtf8(sql));
         }
-        for (const char *sql : kVersion3)
+        if (version < 3) {
+            for (const char *sql : kVersion3)
+                run(QString::fromUtf8(sql));
+        }
+        for (const char *sql : kVersion4)
             run(QString::fromUtf8(sql));
         run(QStringLiteral("PRAGMA user_version = %1").arg(kSchemaVersion));
     });
@@ -375,20 +387,32 @@ void Store::saveTaxSettings(int year, const TaxSettings &t)
 std::vector<Category> Store::categories() const
 {
     std::vector<Category> result;
-    auto q = run(QStringLiteral("SELECT id, name FROM categories ORDER BY name"));
+    auto q = run(QStringLiteral(
+        "SELECT c.id, c.name, p.id, p.name FROM categories c LEFT JOIN categories p ON p.id = c.parent_id "
+        "ORDER BY coalesce(p.name, c.name) COLLATE NOCASE, p.id IS NOT NULL, c.name"));
     while (q.next())
-        result.push_back({q.value(0).toLongLong(), q.value(1).toString()});
+        result.push_back({q.value(0).toLongLong(), q.value(1).toString(), q.value(2).toLongLong(),
+                          q.value(3).toString()});
     return result;
 }
 
-Id Store::addCategory(const QString &name, Cents budget, Month from)
+void Store::requireParent(Id parentId) const
+{
+    if (!run(QStringLiteral("SELECT 1 FROM categories WHERE id = ? AND parent_id IS NULL"), {parentId}).next())
+        throw StoreError(QStringLiteral("A subcategory can't have subcategories of its own."));
+}
+
+Id Store::addCategory(const QString &name, Cents budget, Month from, Id parentId)
 {
     const QString text = requireText(name, "Enter a category name.");
     Id id = 0;
     transaction([&] {
         if (run(QStringLiteral("SELECT 1 FROM categories WHERE name = ?"), {text}).next())
             throw StoreError(QStringLiteral("There's already a category named \"%1\".").arg(text));
-        id = run(QStringLiteral("INSERT INTO categories (name) VALUES (?)"), {text}).lastInsertId().toLongLong();
+        if (parentId)
+            requireParent(parentId);
+        id = run(QStringLiteral("INSERT INTO categories (name, parent_id) VALUES (?,?)"),
+                 {text, parentId ? QVariant(parentId) : QVariant()}).lastInsertId().toLongLong();
         run(QStringLiteral("INSERT INTO category_budgets VALUES (?,?,?)"),
             {id, std::min(from, currentMonth()).key(), qlonglong(budget)});
     });
@@ -401,6 +425,19 @@ void Store::renameCategory(Id id, const QString &name)
     if (run(QStringLiteral("SELECT 1 FROM categories WHERE name = ? AND id <> ?"), {text, id}).next())
         throw StoreError(QStringLiteral("There's already a category named \"%1\".").arg(text));
     run(QStringLiteral("UPDATE categories SET name = ? WHERE id = ?"), {text, id});
+}
+
+void Store::moveCategory(Id id, Id parentId)
+{
+    transaction([&] {
+        if (parentId) {
+            requireParent(parentId);
+            if (id == parentId || run(QStringLiteral("SELECT 1 FROM categories WHERE parent_id = ?"), {id}).next())
+                throw StoreError(QStringLiteral("A category with subcategories can't be a subcategory itself."));
+        }
+        run(QStringLiteral("UPDATE categories SET parent_id = ? WHERE id = ?"),
+            {parentId ? QVariant(parentId) : QVariant(), id});
+    });
 }
 
 void Store::deleteCategory(Id id)
@@ -433,12 +470,36 @@ QHash<Id, Cents> Store::budgets(Month month) const
     return result;
 }
 
-void Store::setBudget(Id categoryId, Cents amount)
+std::vector<BudgetChange> Store::budgetChanges(Id categoryId) const
 {
-    const QString month = currentMonth().key();
+    std::vector<BudgetChange> result;
+    auto q = run(QStringLiteral("SELECT month, amount FROM category_budgets WHERE category_id = ? ORDER BY month"),
+                 {categoryId});
+    while (q.next())
+        result.push_back({Month::parse(q.value(0).toString()), q.value(1).toLongLong()});
+    return result;
+}
+
+void Store::setBudget(Id categoryId, Cents amount, Month from, std::optional<Month> last)
+{
+    if (last && *last < from)
+        throw StoreError(QStringLiteral("The last month can't be before the first."));
     transaction([&] {
-        run(QStringLiteral("DELETE FROM category_budgets WHERE category_id = ? AND month >= ?"), {categoryId, month});
-        run(QStringLiteral("INSERT INTO category_budgets VALUES (?,?,?)"), {categoryId, month, qlonglong(amount)});
+        // Only real changes are stored: a month with the same budget as the one before has no row.
+        const auto setFrom = [&](Month month, Cents value) {
+            run(QStringLiteral("DELETE FROM category_budgets WHERE category_id = ? AND month = ?"),
+                {categoryId, month.key()});
+            const auto before = budgets(month + -1);
+            if (!before.contains(categoryId) || before.value(categoryId) != value)
+                run(QStringLiteral("INSERT INTO category_budgets VALUES (?,?,?)"),
+                    {categoryId, month.key(), qlonglong(value)});
+        };
+        const Cents after = last ? budgets(*last + 1).value(categoryId) : 0;
+        run(QStringLiteral("DELETE FROM category_budgets WHERE category_id = ? AND month >= ? AND (? = 0 OR month <= ?)"),
+            {categoryId, from.key(), last ? 1 : 0, last.value_or(from).key()});
+        setFrom(from, amount);
+        if (last)
+            setFrom(*last + 1, after);
     });
 }
 
@@ -448,10 +509,10 @@ std::vector<Expense> Store::expenses(Month month, Id categoryId) const
 {
     std::vector<Expense> result;
     auto q = run(QStringLiteral(
-        "SELECT e.id, e.category_id, c.name, e.description, e.amount, e.date, e.recurring_id IS NOT NULL "
-        "FROM expenses e JOIN categories c ON c.id = e.category_id "
-        "WHERE e.date BETWEEN ? AND ? AND (? = 0 OR e.category_id = ?) ORDER BY e.date DESC, e.id DESC"),
-        {iso(month.firstDay()), iso(month.lastDay()), categoryId, categoryId});
+        "SELECT e.id, e.category_id, " FULL_NAME ", e.description, e.amount, e.date, e.recurring_id IS NOT NULL "
+        "FROM expenses e JOIN categories c ON c.id = e.category_id LEFT JOIN categories p ON p.id = c.parent_id "
+        "WHERE e.date BETWEEN ? AND ? AND (? = 0 OR c.id = ? OR c.parent_id = ?) ORDER BY e.date DESC, e.id DESC"),
+        {iso(month.firstDay()), iso(month.lastDay()), categoryId, categoryId, categoryId});
     while (q.next()) {
         result.push_back({q.value(0).toLongLong(), q.value(1).toLongLong(), q.value(2).toString(),
                           q.value(3).toString(), q.value(4).toLongLong(),
@@ -524,9 +585,10 @@ std::vector<RecurringExpense> Store::recurringExpenses() const
 {
     std::vector<RecurringExpense> result;
     auto q = run(QStringLiteral(
-        "SELECT v.recurring_id, v.category_id, c.name, v.description, v.amount, v.day, "
+        "SELECT v.recurring_id, v.category_id, " FULL_NAME ", v.description, v.amount, v.day, "
         "(SELECT min(month) FROM recurring_versions WHERE recurring_id = v.recurring_id) "
         "FROM recurring_versions v JOIN categories c ON c.id = v.category_id "
+        "LEFT JOIN categories p ON p.id = c.parent_id "
         "WHERE v.month = (SELECT max(month) FROM recurring_versions WHERE recurring_id = v.recurring_id) "
         "ORDER BY v.day, v.description COLLATE NOCASE"));
     while (q.next()) {

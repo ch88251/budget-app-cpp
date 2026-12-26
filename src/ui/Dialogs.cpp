@@ -56,7 +56,7 @@ void FormDialog::accept()
 void fillCategories(QComboBox *combo, const std::vector<Category> &categories, Id selected)
 {
     for (const auto &c : categories)
-        combo->addItem(c.name, c.id);
+        combo->addItem(c.fullName(), c.id);
     if (const int index = combo->findData(selected); index >= 0)
         combo->setCurrentIndex(index);
 }
@@ -76,14 +76,98 @@ QString expenseProblem(const QLineEdit *description, const MoneyEdit *amount)
 
 // ---- Category ----
 
-CategoryDialog::CategoryDialog(const QString &title, const QString &name, Cents budget, const QString &budgetNote,
-                               QWidget *parent)
-    : FormDialog(title, parent), m_name(new QLineEdit(name)), m_budget(new MoneyEdit)
+namespace {
+
+Cents budgetIn(const std::vector<BudgetChange> &changes, Month month)
+{
+    Cents amount = 0;
+    for (const auto &c : changes)
+        if (c.from <= month)
+            amount = c.amount;
+    return amount;
+}
+
+} // namespace
+
+CategoryDialog::CategoryDialog(const QString &title, const Category &category,
+                               const std::vector<Category> &categories, Cents budget, QWidget *parent)
+    : FormDialog(title, parent), m_name(new QLineEdit(category.name)), m_budget(new MoneyEdit)
 {
     m_budget->setCents(budget);
     m_form->addRow(tr("&Name"), m_name);
+
+    std::vector<Category> parents;
+    bool hasSubcategories = false;
+    for (const auto &c : categories) {
+        if (category.id && c.parentId == category.id)
+            hasSubcategories = true;
+        else if (!c.parentId && c.id != category.id)
+            parents.push_back(c);
+    }
+    if (!hasSubcategories && !parents.empty()) {
+        m_parent = new QComboBox;
+        m_parent->setObjectName(QStringLiteral("parent"));
+        m_parent->addItem(tr("None"), Id(0));
+        fillCategories(m_parent, parents, category.parentId);
+        m_form->addRow(tr("&Subcategory of"), m_parent);
+    }
+
     m_form->addRow(tr("Monthly &budget"), m_budget);
-    m_form->addRow(makeMuted(budgetNote));
+    if (hasSubcategories)
+        m_form->addRow(makeMuted(tr("This budget is for spending that isn't in a subcategory. The subcategories' "
+                                    "budgets are added to it.")));
+}
+
+Id CategoryDialog::parentId() const { return m_parent ? m_parent->currentData().toLongLong() : 0; }
+
+CategoryDialog::CategoryDialog(const std::vector<Category> &categories, const QString &budgetNote, QWidget *parent)
+    : CategoryDialog(tr("Add category"), {}, categories, 0, parent)
+{
+    auto *note = makeMuted(budgetNote);
+    note->setWordWrap(true);
+    m_form->addRow(note);
+}
+
+CategoryDialog::CategoryDialog(const Category &category, const std::vector<Category> &categories,
+                               const std::vector<BudgetChange> &changes, Month month, QWidget *parent)
+    : CategoryDialog(tr("Edit category"), category, categories, budgetIn(changes, month), parent)
+{
+    // The first choice, the default, never touches budgets already set for later months.
+    m_months = new QComboBox;
+    m_months->setObjectName(QStringLiteral("months"));
+    const auto next = std::find_if(changes.begin(), changes.end(), [&](const auto &c) { return c.from > month; });
+    const bool hasLater = next != changes.end();
+    if (!hasLater)
+        m_months->addItem(tr("%1 and later").arg(month.label()), QString());
+    else if (const Month last = next->from + -1; last > month)
+        m_months->addItem(tr("%1 to %2").arg(month.label(), last.label()), last.key());
+    m_months->addItem(tr("%1 only").arg(month.label()), month.key());
+    if (hasLater)
+        m_months->addItem(tr("%1 and later, replacing later changes").arg(month.label()), QString());
+    m_form->addRow(tr("&Applies to"), m_months);
+
+    if (changes.size() > 1) {
+        auto *table = makeTable({tr("From"), tr("Monthly budget")}, 0, 1);
+        table->setSelectionMode(QAbstractItemView::NoSelection);
+        table->setFocusPolicy(Qt::NoFocus);
+        table->setFixedHeight(150);
+        table->setRowCount(int(changes.size()));
+        for (int i = 0; i < int(changes.size()); ++i) {
+            table->setItem(i, 0, textItem(changes[std::size_t(i)].from.label()));
+            table->setItem(i, 1, moneyItem(this, changes[std::size_t(i)].amount));
+        }
+        m_form->addRow(makeLabel(tr("Budget now set")));
+        m_form->addRow(table);
+        const int current = int(std::count_if(changes.begin(), changes.end(),
+                                              [&](const auto &c) { return c.from <= month; })) - 1;
+        table->scrollToItem(table->item(std::max(0, current), 0));
+    }
+}
+
+std::optional<Month> CategoryDialog::lastMonth() const
+{
+    const QString key = m_months ? m_months->currentData().toString() : QString();
+    return key.isEmpty() ? std::nullopt : std::optional(Month::parse(key));
 }
 
 QString CategoryDialog::problem() const
@@ -94,11 +178,14 @@ QString CategoryDialog::problem() const
 Id addCategoryWithDialog(QWidget *parent, Store &store, Month monthOnScreen)
 {
     const Month from = std::min(monthOnScreen, store.currentMonth());
-    CategoryDialog dialog(QObject::tr("Add category"), {}, 0,
-                          QObject::tr("The budget applies from %1 on.").arg(from.label()), parent);
     Id id = 0;
-    while (id == 0 && dialog.exec() == QDialog::Accepted)
-        guarded(parent, [&] { id = store.addCategory(dialog.name(), dialog.budget(), from); });
+    guarded(parent, [&] {
+        CategoryDialog dialog(store.categories(),
+                              QObject::tr("The budget applies from %1 on. To change it for other months, edit the "
+                                          "category while viewing that month.").arg(from.label()), parent);
+        while (id == 0 && dialog.exec() == QDialog::Accepted)
+            guarded(parent, [&] { id = store.addCategory(dialog.name(), dialog.budget(), from, dialog.parentId()); });
+    });
     return id;
 }
 

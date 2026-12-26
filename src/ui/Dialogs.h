@@ -40,15 +40,24 @@ void fillCategories(QComboBox *combo, const std::vector<Category> &categories, I
 class CategoryDialog : public FormDialog
 {
 public:
-    // budgetNote says which months the budget applies to.
-    CategoryDialog(const QString &title, const QString &name, Cents budget, const QString &budgetNote, QWidget *parent);
+    // For a new category. budgetNote says which months the budget applies to.
+    CategoryDialog(const std::vector<Category> &categories, const QString &budgetNote, QWidget *parent);
+    // For the budget in the given month, with a choice of how many months the change covers.
+    CategoryDialog(const Category &category, const std::vector<Category> &categories,
+                   const std::vector<BudgetChange> &changes, Month month, QWidget *parent);
     QString name() const { return m_name->text(); }
+    Id parentId() const; // 0: not a subcategory
     Cents budget() const { return m_budget->cents(); }
+    std::optional<Month> lastMonth() const; // none: every later month
 
 private:
+    CategoryDialog(const QString &title, const Category &category, const std::vector<Category> &categories,
+                   Cents budget, QWidget *parent);
     QString problem() const override;
     QLineEdit *m_name;
+    QComboBox *m_parent = nullptr; // left out when there's nothing to choose
     MoneyEdit *m_budget;
+    QComboBox *m_months = nullptr; // data: the last month's key, or empty for every later month
 };
 
 // Asks for a new category and adds it. Returns its id, or 0 if cancelled.

@@ -13,6 +13,18 @@ ctest --test-dir build -j3 --output-on-failure
 
 Data is stored in `~/.local/share/budget/budget.db`. Use `--db path` for another file.
 
+## Subcategories
+
+To split up a category such as Utilities, add another one, such as Electric, and choose Utilities under
+"Subcategory of". Editing an existing category can move it too. A category's budget and spending include its
+subcategories'. Any budget or expenses of its own are listed under it as "Not in a subcategory". Every name can be
+used only once, and subcategories can't have their own subcategories.
+
+## Budgets that change over time
+
+On the Budget page, go to the month the new budget starts, then edit the category. "Applies to" chooses whether
+the budget covers that month only or later months too. Other months keep theirs.
+
 ## Yearly tax update
 
 Each fall, add a row to `kTaxYears` in `src/core/Tax.cpp` from the new IRS revenue procedure and

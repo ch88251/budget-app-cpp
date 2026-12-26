@@ -90,10 +90,22 @@ struct TaxSettings
     std::optional<Cents> stateOverride;
 };
 
+// Subcategories go one level deep: a category that has some is never one itself.
 struct Category
 {
     Id id = 0;
     QString name;
+    Id parentId = 0; // 0 = not a subcategory
+    QString parentName;
+
+    QString fullName() const { return parentId ? parentName + QStringLiteral(": ") + name : name; }
+};
+
+// A category's monthly budget from a month on, until its next change.
+struct BudgetChange
+{
+    Month from;
+    Cents amount = 0;
 };
 
 struct Expense

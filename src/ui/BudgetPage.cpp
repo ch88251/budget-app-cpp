@@ -12,6 +12,7 @@
 #include <QStyledItemDelegate>
 #include <QTableWidget>
 #include <QVBoxLayout>
+#include <algorithm>
 
 namespace {
 
@@ -58,7 +59,7 @@ public:
 
     QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &) const override
     {
-        return {130 + option.fontMetrics.horizontalAdvance(tr("0000% - Over budget")), 30};
+        return {130 + option.fontMetrics.horizontalAdvance(tr("No budget - Over budget")), 30};
     }
 };
 
@@ -136,7 +137,7 @@ BudgetPage::BudgetPage(Store &store, QWidget *parent) : Page(store, parent)
 int BudgetPage::selectedIndex() const
 {
     const auto rows = m_table->selectionModel()->selectedRows();
-    return !rows.isEmpty() && rows[0].row() < int(m_categories.size()) ? rows[0].row() : -1;
+    return !rows.isEmpty() && rows[0].row() < int(m_lines.size()) ? rows[0].row() : -1;
 }
 
 void BudgetPage::refresh()
@@ -153,12 +154,10 @@ void BudgetPage::refresh()
     setMoney(m_afterTax, month.afterTax);
     setMoney(m_net, month.net());
 
-    m_categories = m_store.categories();
-    const auto budgets = m_store.budgets(m_month);
-    const auto spent = m_store.spentByCategory(m_month);
+    m_lines = categoryLines(m_store.categories(), m_store.budgets(m_month), m_store.spentByCategory(m_month));
     Cents totalBudget = 0, totalSpent = 0;
 
-    const int count = int(m_categories.size());
+    const int count = int(m_lines.size());
     m_table->clearSelection();
     m_table->clearContents();
     m_table->setRowCount(count ? count + 1 : 0);
@@ -176,11 +175,12 @@ void BudgetPage::refresh()
         m_table->setItem(row, kUsedColumn, item);
     };
     for (int i = 0; i < count; ++i) {
-        const auto &c = m_categories[std::size_t(i)];
-        const Cents b = budgets.value(c.id), s = spent.value(c.id);
-        fill(i, c.name, b, s);
-        totalBudget += b;
-        totalSpent += s;
+        const auto &line = m_lines[std::size_t(i)];
+        fill(i, line.label(), line.budgeted, line.spent);
+        if (line.kind == CategoryLine::Kind::Category) { // it includes its subcategories
+            totalBudget += line.budgeted;
+            totalSpent += line.spent;
+        }
     }
     if (count) {
         fill(count, tr("Total"), totalBudget, totalSpent);
@@ -213,20 +213,20 @@ void BudgetPage::editCategory()
     const int index = selectedIndex();
     if (index < 0)
         return;
-    const Category category = m_categories[std::size_t(index)];
+    const Category category = m_lines[std::size_t(index)].category;
     guarded(this, [&] {
-        // Always the budget being changed: the current month's, whichever month is on screen.
-        const Month now = m_store.currentMonth();
-        const Cents budget = m_store.budgets(now).value(category.id);
-        CategoryDialog dialog(tr("Edit category"), category.name, budget,
-                              tr("A new budget applies to %1 and later. Earlier months keep theirs.").arg(now.label()),
-                              this);
+        const Cents budget = m_store.budgets(m_month).value(category.id);
+        CategoryDialog dialog(category, m_store.categories(), m_store.budgetChanges(category.id), m_month, this);
         while (dialog.exec() == QDialog::Accepted) {
             const bool saved = guarded(this, [&] {
                 if (dialog.name() != category.name)
                     m_store.renameCategory(category.id, dialog.name());
-                if (dialog.budget() != budget)
-                    m_store.setBudget(category.id, dialog.budget());
+                if (dialog.parentId() != category.parentId)
+                    m_store.moveCategory(category.id, dialog.parentId());
+                // The same budget can still replace later changes. Otherwise there's nothing to save,
+                // and a month before the category started must not gain a budget of zero.
+                if (dialog.budget() != budget || !dialog.lastMonth())
+                    m_store.setBudget(category.id, dialog.budget(), m_month, dialog.lastMonth());
             });
             if (saved)
                 break;
@@ -240,13 +240,16 @@ void BudgetPage::deleteCategory()
     const int index = selectedIndex();
     if (index < 0)
         return;
-    const Category category = m_categories[std::size_t(index)];
+    const Category category = m_lines[std::size_t(index)].category;
     guarded(this, [&] {
         const int count = m_store.expenseCount(category.id);
-        const QString question = count == 0
+        QString question = count == 0
             ? tr("Delete \"%1\"?").arg(category.name)
             : tr("Delete \"%1\" and its expenses (%2, across all months)? This can't be undone.")
                   .arg(category.name).arg(count);
+        const auto categories = m_store.categories();
+        if (std::any_of(categories.begin(), categories.end(), [&](const auto &c) { return c.parentId == category.id; }))
+            question += tr("\n\nIts subcategories and their expenses are kept, as categories of their own.");
         if (confirmDelete(this, question)) {
             m_store.deleteCategory(category.id);
             refresh();

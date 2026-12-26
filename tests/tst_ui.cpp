@@ -200,6 +200,114 @@ private slots:
         QVERIFY(found);
     }
 
+    void editingABudgetForTheMonthOnScreen()
+    {
+        Store store(":memory:", [] { return QDate(2026, 12, 23); });
+        const Id gifts = store.addCategory("Gifts", 5000, Month(2026, 12));
+        MainWindow w(store);
+        w.show();
+        QStringList choices;
+        const auto edit = [&](Month month, double amount, int choice, const QString &name) {
+            w.setMonth(month);
+            for (auto *t : w.findChildren<QTableWidget *>())
+                if (t->isVisible())
+                    t->selectRow(0);
+            QTimer::singleShot(0, [&, amount, choice, name] {
+                auto *dialog = static_cast<QDialog *>(QApplication::activeModalWidget());
+                auto *months = dialog->findChild<QComboBox *>("months");
+                choices.clear();
+                for (int i = 0; i < months->count(); ++i)
+                    choices << months->itemText(i);
+                months->setCurrentIndex(choice);
+                dialog->findChild<QDoubleSpinBox *>()->setValue(amount);
+                shot(*dialog, name);
+                dialog->accept();
+            });
+            button(w, "Edit...")->click();
+        };
+        const auto in = [&](int year, int month) { return store.budgets(Month(year, month)).value(gifts); };
+
+        edit(Month(2027, 12), 400, 1, "category-dialog");
+        QCOMPARE(choices, QStringList({"December 2027 and later", "December 2027 only"}));
+        QCOMPARE(in(2027, 11), 5000);
+        QCOMPARE(in(2027, 12), 40000);
+        QCOMPARE(in(2028, 1), 5000);
+        QVERIFY(hasLabel(w, "($400.00)")); // the page shows the new budget
+
+        edit(Month(2027, 3), 60, 0, "category-dialog-changes");
+        QCOMPARE(choices, QStringList({"March 2027 to November 2027", "March 2027 only",
+                                       "March 2027 and later, replacing later changes"}));
+        QCOMPARE(in(2027, 2), 5000);
+        QCOMPARE(in(2027, 11), 6000);
+        QCOMPARE(in(2027, 12), 40000);
+
+        edit(Month(2027, 12), 70, 1, "category-dialog-replace");
+        QCOMPARE(choices, QStringList({"December 2027 only", "December 2027 and later, replacing later changes"}));
+        QCOMPARE(in(2027, 11), 6000);
+        QCOMPARE(in(2030, 1), 7000);
+
+        // Saving with nothing changed, before the category started, doesn't start it earlier.
+        edit(Month(2026, 1), 0, 0, "category-dialog-before");
+        QVERIFY(store.firstTrackedMonth() == Month(2026, 12));
+    }
+
+    void subcategories()
+    {
+        Store store(":memory:", [] { return QDate(2026, 12, 23); });
+        const Month december(2026, 12);
+        store.addCategory("Groceries", 60000, december);
+        const Id utilities = store.addCategory("Utilities", 1000, december);
+        store.addCategory("Water", 4000, december);
+        MainWindow w(store);
+        w.show();
+        const auto table = [&] {
+            for (auto *t : w.findChildren<QTableWidget *>())
+                if (t->isVisible())
+                    return t;
+            return static_cast<QTableWidget *>(nullptr);
+        };
+        const auto inDialog = [&](const QString &name, double budget, const QString &shotName) {
+            QTimer::singleShot(0, [&store, name, budget, shotName] {
+                auto *dialog = static_cast<QDialog *>(QApplication::activeModalWidget());
+                dialog->findChild<QLineEdit *>()->setText(name);
+                if (auto *parent = dialog->findChild<QComboBox *>("parent"))
+                    parent->setCurrentText("Utilities");
+                dialog->findChild<QDoubleSpinBox *>()->setValue(budget);
+                shot(*dialog, shotName);
+                dialog->accept();
+            });
+        };
+        inDialog("Electric", 90, "subcategory-add");
+        button(w, "Add category...")->click();
+        inDialog("Water", 40, "subcategory-move");
+        table()->selectRow(3); // Groceries, Utilities, Electric, Not in a subcategory, Water
+        QCOMPARE(table()->item(3, 0)->text().trimmed(), "Not in a subcategory");
+        table()->selectRow(4);
+        button(w, "Edit...")->click();
+        QCOMPARE(store.categories()[2].fullName(), "Utilities: Electric");
+        QCOMPARE(store.categories()[3].fullName(), "Utilities: Water");
+        QCOMPARE(table()->rowCount(), 6);
+        QCOMPARE(table()->item(1, 1)->text(), "$140.00");
+        QCOMPARE(table()->item(5, 1)->text(), "$740.00"); // the total counts everything once
+
+        // A category with subcategories edits its own budget and can't be moved.
+        inDialog("Utilities", 0, "subcategory-parent");
+        table()->selectRow(1);
+        button(w, "Edit...")->click();
+        QCOMPARE(store.budgets(december).value(utilities), 0);
+        QCOMPARE(table()->rowCount(), 5);
+
+        store.addExpense({0, store.categories()[2].id, {}, "Power bill", 8250, QDate(2026, 12, 3)});
+        store.addExpense({0, utilities, {}, "Late fee", 500, QDate(2026, 12, 4)});
+        w.setMonth(december);
+        shot(w, "subcategory-budget");
+        w.showPage(1);
+        shot(w, "subcategory-expenses");
+        w.showPage(3);
+        w.resize(1080, 1150);
+        shot(w, "subcategory-reports");
+    }
+
     void clickingIntoAnAmountReplacesIt_data()
     {
         QTest::addColumn<QString>("typed");

@@ -83,7 +83,14 @@ void ReportsPage::refresh()
         label->setAlignment(Qt::AlignLeft);
 
     m_monthChart->setRows(report.months);
-    m_categoryChart->setRows(report.months.empty() ? std::vector<ReportRow>() : report.categories);
+    // The chart has whole categories; the table breaks them down.
+    std::vector<ReportRow> bars, lines;
+    for (const auto &line : report.categories) {
+        lines.push_back({line.label(), line.label(), line.budgeted, line.spent});
+        if (line.kind == CategoryLine::Kind::Category)
+            bars.push_back(lines.back());
+    }
+    m_categoryChart->setRows(report.months.empty() ? std::vector<ReportRow>() : bars);
 
     const auto fill = [&](QTableWidget *table, const std::vector<ReportRow> &rows, bool months) {
         table->clearContents();
@@ -104,6 +111,6 @@ void ReportsPage::refresh()
             makeRowBold(table, table->rowCount() - 1);
     };
     fill(m_monthTable, report.months, true);
-    fill(m_categoryTable, report.categories, false);
+    fill(m_categoryTable, lines, false);
     fitTableHeight(m_categoryTable);
 }
