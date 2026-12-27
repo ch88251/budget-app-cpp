@@ -671,11 +671,7 @@ QString IncomeDialog::problem() const
     const auto s = source();
     if (std::any_of(s.items.begin(), s.items.end(), [](const PayItem &i) { return i.name.isEmpty(); }))
         return tr("Enter a name for each deduction and tax.");
-    Cents taken = s.yearlyPreTax(s.salary) + s.yearly(PayItem::Kind::AfterTax, s.salary)
-        + s.yearly(PayItem::Kind::Tax, s.salary);
-    for (const auto &tax : {s.federalTax, s.stateTax})
-        taken += tax ? s.yearly(*tax, s.salary) : 0;
-    if (taken > s.salary)
+    if (s.yearlyTaken(s.salary) > s.salary)
         return s.isSocialSecurity() ? tr("The deductions and taxes add up to more than the benefit.")
                                     : tr("The deductions and taxes add up to more than the yearly gross income.");
     return {};
@@ -700,6 +696,149 @@ IncomeSource IncomeDialog::source() const
     s.federalTax = m_federal->tax();
     s.stateTax = m_state->tax();
     return s;
+}
+
+// ---- Retirement ----
+
+RetirementDialog::RetirementDialog(const std::vector<IncomeSource> &jobs, const RetirementPlan &plan, Month now,
+                                   QWidget *parent)
+    : FormDialog(plan.sourceId ? tr("Edit 401(k) plan") : tr("Add 401(k) plan"), parent), m_jobs(jobs),
+      m_plan(plan), m_now(now), m_job(new QComboBox), m_contribution(new PercentEdit),
+      m_contributionNote(makeMuted()), m_hasMatch(new QCheckBox(tr("Company &match"))),
+      m_matchRate(new PercentEdit), m_matchLimit(new PercentEdit), m_balance(new MoneyEdit),
+      m_balanceMonth(new MonthEdit(plan.balanceMonth)), m_birth(new MonthEdit(plan.birth)), m_age(new QSpinBox),
+      m_return(new PercentEdit), m_raise(new PercentEdit)
+{
+    m_contribution->setObjectName(QStringLiteral("contribution"));
+    m_hasMatch->setObjectName(QStringLiteral("hasMatch"));
+    m_matchRate->setObjectName(QStringLiteral("matchRate"));
+    m_matchLimit->setObjectName(QStringLiteral("matchLimit"));
+    m_balance->setObjectName(QStringLiteral("balance"));
+    m_birth->setObjectName(QStringLiteral("birth"));
+    m_age->setObjectName(QStringLiteral("age"));
+
+    for (const auto &job : m_jobs)
+        m_job->addItem(job.person.isEmpty() ? job.name : tr("%1 (%2)").arg(job.name, job.person));
+    m_job->setEnabled(plan.sourceId == 0);
+    m_form->addRow(tr("&Job"), m_job);
+    m_contribution->setSuffix(tr("% of pay"));
+    m_form->addRow(tr("Your &contribution"), m_contribution);
+    m_form->addRow(m_contributionNote);
+
+    const EmployerMatch match = plan.match.value_or(EmployerMatch{});
+    m_hasMatch->setChecked(plan.match.has_value());
+    m_matchRate->setMaximum(1000);
+    m_matchRate->setValue(match.rate);
+    m_matchRate->setAccessibleName(tr("Percent of your contributions matched"));
+    m_matchLimit->setValue(match.limit);
+    m_matchLimit->setAccessibleName(tr("Percent of pay matched up to"));
+    auto *matchFields = new QWidget;
+    auto *row = new QHBoxLayout(matchFields);
+    row->setContentsMargins(0, 0, 0, 0);
+    row->addWidget(m_matchRate, 1);
+    row->addWidget(makeLabel(tr("of what you put in, up to")));
+    row->addWidget(m_matchLimit, 1);
+    row->addWidget(makeLabel(tr("of pay")));
+    matchFields->setEnabled(plan.match.has_value());
+    connect(m_hasMatch, &QCheckBox::toggled, matchFields, &QWidget::setEnabled);
+    m_form->addRow(m_hasMatch, matchFields);
+    m_form->addRow(makeMuted(tr("For a match in steps, enter the average. For example, 100% of the first 3% of pay "
+                                "and 50% of the next 2% is 80% up to 5%.")));
+
+    m_balance->setCents(plan.balance);
+    m_form->addRow(tr("Current &balance"), m_balance);
+    m_form->addRow(tr("Balance at the end &of"), m_balanceMonth);
+    connect(m_balance, &QDoubleSpinBox::valueChanged, this, [this] { m_balanceMonth->setDate(m_now.firstDay()); });
+    m_form->addRow(tr("Bo&rn in"), m_birth);
+    m_age->setRange(40, 80);
+    m_age->setValue(plan.retirementAge);
+    m_form->addRow(tr("Retire at &age"), m_age);
+    m_return->setMaximum(20);
+    m_return->setValue(plan.yearlyReturn);
+    m_form->addRow(tr("Yearly return on in&vestments"), m_return);
+    m_raise->setMaximum(20);
+    m_raise->setValue(plan.yearlyRaise);
+    m_form->addRow(tr("Yearly &pay raise"), m_raise);
+    m_form->addRow(makeMuted(tr("The return and raise are your assumptions. Pay changes already entered on the "
+                                "Income page are used too.")));
+    setMinimumWidth(560);
+
+    connect(m_job, &QComboBox::currentIndexChanged, this, &RetirementDialog::showJob);
+    showJob();
+}
+
+const IncomeSource &RetirementDialog::selectedJob() const
+{
+    return m_jobs[std::size_t(std::max(0, m_job->currentIndex()))];
+}
+
+Cents RetirementDialog::pay() const
+{
+    const Cents current = selectedJob().salaryIn(m_now);
+    return current > 0 ? current : selectedJob().salary; // not started yet, or ended
+}
+
+void RetirementDialog::showJob()
+{
+    QStringList names;
+    for (const auto &item : selectedJob().items) {
+        if (item.kind == PayItem::Kind::PreTaxIncomeOnly)
+            names << item.name;
+    }
+    m_contribution->setValue(selectedJob().contributionPercent(pay()));
+    m_shownContribution = m_contribution->value();
+    m_contribution->setEnabled(names.size() <= 1);
+    m_contributionNote->setText(
+        names.isEmpty() ? tr("This adds a 401(k) deduction to the job on the Income page, which lowers its net income.")
+        : names.size() == 1 ? tr("This is \"%1\" on the Income page. Changing it here changes it there, and net "
+                                 "income with it.").arg(names.front())
+                            : tr("This is the total of %1. Change them on the Income page.")
+                                  .arg(names.join(tr(", "))));
+}
+
+QString RetirementDialog::problem() const
+{
+    if (plan().retirement() <= plan().balanceMonth)
+        return tr("The retirement age has to be after the month of the balance. Check the birth month and age.");
+    if (m_birth->monthValue() >= m_now)
+        return tr("Enter the month you were born.");
+    if (const auto changed = changedJob(); changed && changed->yearlyTaken(pay()) > pay())
+        return tr("The contribution and the job's other deductions and taxes add up to more than its pay.");
+    return {};
+}
+
+RetirementPlan RetirementDialog::plan() const
+{
+    RetirementPlan p = m_plan;
+    p.sourceId = selectedJob().id;
+    p.birth = m_birth->monthValue();
+    p.retirementAge = m_age->value();
+    p.balance = m_balance->cents();
+    p.balanceMonth = m_balanceMonth->monthValue();
+    p.match = m_hasMatch->isChecked() ? std::optional(EmployerMatch{m_matchRate->value(), m_matchLimit->value()})
+                                      : std::nullopt;
+    p.yearlyReturn = m_return->value();
+    p.yearlyRaise = m_raise->value();
+    return p;
+}
+
+std::optional<IncomeSource> RetirementDialog::changedJob() const
+{
+    // Left alone, a contribution entered in dollars stays in dollars.
+    if (m_contribution->value() == m_shownContribution)
+        return std::nullopt;
+    IncomeSource job = selectedJob();
+    const auto item = std::find_if(job.items.begin(), job.items.end(), [](const PayItem &i) {
+        return i.kind == PayItem::Kind::PreTaxIncomeOnly;
+    });
+    const QString name = item == job.items.end() ? tr("401(k)") : item->name;
+    const PayItem contribution{name, PayItem::Kind::PreTaxIncomeOnly, PayItem::Unit::PercentOfPay, 0,
+                               m_contribution->value()};
+    if (item == job.items.end())
+        job.items.push_back(contribution);
+    else
+        *item = contribution;
+    return job;
 }
 
 // ---- Taxes ----

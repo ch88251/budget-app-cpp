@@ -134,6 +134,35 @@ private:
     MoneyEdit *m_newSalary;
 };
 
+// One job's 401(k): the plan, and the contribution, which belongs to the job.
+class RetirementDialog : public FormDialog
+{
+public:
+    // jobs has the ones to choose from; when editing, only the plan's own. It can't be empty.
+    RetirementDialog(const std::vector<IncomeSource> &jobs, const RetirementPlan &plan, Month now, QWidget *parent);
+    RetirementPlan plan() const;
+    std::optional<IncomeSource> changedJob() const; // the job to save, if its contribution was changed
+
+private:
+    QString problem() const override;
+    const IncomeSource &selectedJob() const;
+    Cents pay() const;
+    void showJob();
+    std::vector<IncomeSource> m_jobs;
+    RetirementPlan m_plan;
+    Month m_now;
+    double m_shownContribution = 0;
+    QComboBox *m_job;
+    PercentEdit *m_contribution;
+    QLabel *m_contributionNote;
+    QCheckBox *m_hasMatch;
+    PercentEdit *m_matchRate, *m_matchLimit;
+    MoneyEdit *m_balance;
+    MonthEdit *m_balanceMonth, *m_birth;
+    QSpinBox *m_age;
+    PercentEdit *m_return, *m_raise;
+};
+
 class TaxDialog : public FormDialog
 {
 public:

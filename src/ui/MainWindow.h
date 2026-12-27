@@ -31,6 +31,7 @@ private:
     QListWidget *m_nav;
     QStackedWidget *m_pages;
     QLabel *m_title;
+    QWidget *m_period; // the controls below
     QComboBox *m_monthBox;
     QSpinBox *m_yearBox;
     QPushButton *m_now;

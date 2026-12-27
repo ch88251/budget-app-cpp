@@ -75,9 +75,42 @@ struct IncomeSource
     Cents yearly(const PayItem &item, Cents yearlySalary) const;
     Cents yearly(PayItem::Kind itemKind, Cents yearlySalary) const;
     Cents yearlyPreTax(Cents yearlySalary) const; // both pre-tax kinds
+    Cents yearlyTaken(Cents yearlySalary) const; // all items and entered taxes
     Cents yearly(const FixedTax &tax, Cents yearlySalary) const;
+    // 401(k) and similar contributions as a percent of pay, however they were entered.
+    double contributionPercent(Cents yearlySalary) const
+    {
+        return yearlySalary > 0
+            ? 100.0 * double(yearly(PayItem::Kind::PreTaxIncomeOnly, yearlySalary)) / double(yearlySalary) : 0;
+    }
     bool isSocialSecurity() const { return kind == Kind::SocialSecurity; }
     bool isJob() const { return kind == Kind::Job; } // only wages have Social Security and Medicare tax
+};
+
+// What an employer adds to a 401(k): rate percent of the employee's contributions, counting
+// contributions up to limit percent of pay.
+struct EmployerMatch
+{
+    double rate = 50;
+    double limit = 6;
+
+    bool operator==(const EmployerMatch &) const = default;
+};
+
+// The 401(k) of one job. Contributions aren't here: they're the job's PreTaxIncomeOnly items, so
+// the projection and net income always agree.
+struct RetirementPlan
+{
+    Id sourceId = 0; // the job
+    Month birth;
+    int retirementAge = 67;
+    Cents balance = 0; // at the end of balanceMonth
+    Month balanceMonth;
+    std::optional<EmployerMatch> match;
+    double yearlyReturn = 6; // percent
+    double yearlyRaise = 3; // percent
+
+    Month retirement() const { return birth + 12 * retirementAge; } // the first month without pay
 };
 
 struct TaxSettings

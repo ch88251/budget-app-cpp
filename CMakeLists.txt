@@ -17,6 +17,7 @@ add_library(budget_core STATIC
   src/core/Models.h
   src/core/Tax.h src/core/Tax.cpp
   src/core/Income.h src/core/Income.cpp
+  src/core/Retirement.h src/core/Retirement.cpp
   src/core/Store.h src/core/Store.cpp
   src/core/Report.h src/core/Report.cpp)
 target_include_directories(budget_core PUBLIC src)
@@ -31,6 +32,7 @@ add_library(budget_ui STATIC
   src/ui/ExpensesPage.h src/ui/ExpensesPage.cpp
   src/ui/IncomePage.h src/ui/IncomePage.cpp
   src/ui/ReportsPage.h src/ui/ReportsPage.cpp
+  src/ui/RetirementPage.h src/ui/RetirementPage.cpp
   src/ui/MainWindow.h src/ui/MainWindow.cpp)
 target_link_libraries(budget_ui PUBLIC budget_core Qt6::Widgets)
 
@@ -49,7 +51,7 @@ install(TARGETS budget RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 include(CTest)
 if(BUILD_TESTING)
   find_package(Qt6 REQUIRED COMPONENTS Test)
-  foreach(t tst_income tst_store tst_ui)
+  foreach(t tst_income tst_retirement tst_store tst_ui)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE budget_ui Qt6::Test)
     add_test(NAME ${t} COMMAND ${t})

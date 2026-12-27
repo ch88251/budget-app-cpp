@@ -51,6 +51,15 @@ Cents IncomeSource::yearly(const FixedTax &tax, Cents yearlySalary) const
     return std::llround(double(taxable) * tax.percent / 100);
 }
 
+Cents IncomeSource::yearlyTaken(Cents yearlySalary) const
+{
+    Cents taken = yearlyPreTax(yearlySalary) + yearly(PayItem::Kind::AfterTax, yearlySalary)
+        + yearly(PayItem::Kind::Tax, yearlySalary);
+    for (const auto &tax : {federalTax, stateTax})
+        taken += tax ? yearly(*tax, yearlySalary) : 0;
+    return taken;
+}
+
 IncomeFigures YearIncome::averageMonth() const
 {
     const auto twelfth = [](Cents c) { return proportion(c, 1, 12); };

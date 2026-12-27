@@ -33,6 +33,11 @@ public:
     Id saveIncomeSource(const IncomeSource &source); // adds when id is 0
     void deleteIncomeSource(Id id);
 
+    // At most one per income source, and deleted with it.
+    std::vector<RetirementPlan> retirementPlans() const; // in incomeSources() order
+    void saveRetirementPlan(const RetirementPlan &plan); // adds or replaces
+    void deleteRetirementPlan(Id sourceId);
+
     // Filing status and state rate carry over to years without their own settings;
     // overrides belong to one year.
     TaxSettings taxSettings(int year) const;

@@ -193,6 +193,63 @@ private slots:
         QVERIFY(QFile::exists(path + ".v3-backup"));
     }
 
+    void upgradesVersion4Files()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("v4.db");
+        {
+            Store store(path, clock());
+            store.addCategory("Rent", 100000, Month(2026, 5));
+        }
+        {
+            auto db = QSqlDatabase::addDatabase("QSQLITE", "v4");
+            db.setDatabaseName(path);
+            QVERIFY(db.open());
+            QSqlQuery q(db);
+            for (const char *sql : {"DROP TABLE retirement_plans", "PRAGMA user_version = 4"})
+                QVERIFY2(q.exec(sql), qPrintable(q.lastError().text()));
+        }
+        QSqlDatabase::removeDatabase("v4");
+        Store store(path, clock());
+        QCOMPARE(store.categories().size(), 1);
+        QVERIFY(store.retirementPlans().empty());
+        QVERIFY(QFile::exists(path + ".v4-backup"));
+    }
+
+    void retirementPlans()
+    {
+        IncomeSource job;
+        job.name = "Acme";
+        job.salary = 9000000;
+        job.id = m_store->saveIncomeSource(job);
+        RetirementPlan p;
+        p.sourceId = job.id;
+        p.birth = Month(1985, 3);
+        p.retirementAge = 62;
+        p.balance = 4500050;
+        p.balanceMonth = Month(2026, 5);
+        p.match = EmployerMatch{80, 5};
+        p.yearlyReturn = 6.5;
+        p.yearlyRaise = 2.25;
+        m_store->saveRetirementPlan(p);
+        m_store->saveIncomeSource(job); // editing the job keeps its plan
+        QCOMPARE(m_store->retirementPlans().size(), 1);
+        const auto saved = m_store->retirementPlans()[0];
+        QVERIFY(saved.birth == p.birth && saved.balanceMonth == p.balanceMonth && saved.match == p.match);
+        QCOMPARE(saved.retirementAge, 62);
+        QCOMPARE(saved.balance, p.balance);
+        QCOMPARE(saved.yearlyReturn, 6.5);
+        QCOMPARE(saved.yearlyRaise, 2.25);
+        p.match.reset();
+        m_store->saveRetirementPlan(p); // replaces it
+        QCOMPARE(m_store->retirementPlans().size(), 1);
+        QVERIFY(!m_store->retirementPlans()[0].match);
+        p.birth = Month(1950, 1);
+        QVERIFY_THROWS_EXCEPTION(StoreError, m_store->saveRetirementPlan(p));
+        m_store->deleteIncomeSource(job.id);
+        QVERIFY(m_store->retirementPlans().empty());
+    }
+
     void taxSettingsCarryOver()
     {
         TaxSettings t;

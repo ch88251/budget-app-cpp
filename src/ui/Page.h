@@ -13,6 +13,7 @@ public:
     explicit Page(Store &store, QWidget *parent = nullptr) : QWidget(parent), m_store(store) {}
 
     virtual bool usesYear() const { return false; } // the header picks a year, not a month
+    virtual bool usesPeriod() const { return true; } // false hides the header's month and year
     virtual void refresh() = 0;
     void show(Month month)
     {

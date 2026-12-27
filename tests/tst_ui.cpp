@@ -8,6 +8,7 @@
 #include <QLabel>
 #include <QLayout>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QStyleFactory>
 #include <QTableWidget>
 #include <QTimer>
@@ -59,7 +60,7 @@ private slots:
         Store store(":memory:", [] { return QDate(2026, 12, 23); });
         MainWindow w(store);
         w.show();
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             w.showPage(i);
             shot(w, QStringLiteral("empty%1").arg(i));
         }
@@ -564,6 +565,71 @@ private slots:
         }
         d.accept();
         QVERIFY(!d.isVisible());
+    }
+
+    void retirementPlan()
+    {
+        Store store(":memory:", [] { return QDate(2026, 12, 23); });
+        IncomeSource job;
+        job.name = "Acme Corp";
+        job.person = "Alex";
+        job.salary = 8400000;
+        store.saveIncomeSource(job);
+        MainWindow w(store);
+        w.show();
+        w.showPage(4);
+        QVERIFY(!button(w, "This month") && !button(w, "This year"));
+        const auto inDialog = [](const std::function<void(QDialog &)> &work) {
+            QTimer::singleShot(0, [work] { work(*static_cast<QDialog *>(QApplication::activeModalWidget())); });
+        };
+        inDialog([](QDialog &d) {
+            d.findChild<QDoubleSpinBox *>("contribution")->setValue(8);
+            d.findChild<QCheckBox *>("hasMatch")->setChecked(true);
+            d.findChild<QDoubleSpinBox *>("balance")->setValue(45000);
+            d.findChild<QDateEdit *>("birth")->setDate(QDate(1988, 5, 1));
+            shot(d, "retirement-dialog");
+            d.accept();
+        });
+        button(w, "Add plan...")->click();
+        QVERIFY(!button(w, "Add plan...")->isEnabled()); // the only job has one
+        QCOMPARE(store.retirementPlans().size(), 1);
+        QVERIFY((store.retirementPlans()[0].match == EmployerMatch{50, 6}));
+        // The contribution is the job's deduction, so net income has it too.
+        QCOMPARE(calculateIncome(store.incomeSources(), {}, 2026).total.deductions, 672000);
+        QVERIFY(hasLabel(w, "Acme Corp at age 67"));
+        w.resize(1080, 1000);
+        shot(w, "retirement");
+
+        // An amount in dollars stays as it is unless the percent is changed.
+        job = store.incomeSources()[0];
+        job.items = {{"403(b)", PayItem::Kind::PreTaxIncomeOnly, PayItem::Unit::PerPaycheck, 12345, 0}};
+        store.saveIncomeSource(job);
+        w.showPage(0);
+        w.showPage(4);
+        inDialog([](QDialog &d) {
+            d.findChild<QCheckBox *>("hasMatch")->setChecked(false);
+            d.accept();
+        });
+        button(w, "Edit...")->click();
+        QCOMPARE(store.incomeSources()[0].items[0].amount, 12345);
+        QVERIFY(!store.retirementPlans()[0].match);
+        inDialog([](QDialog &d) {
+            auto *contribution = d.findChild<QDoubleSpinBox *>("contribution");
+            contribution->setValue(100);
+            d.findChild<QSpinBox *>("age")->setValue(40);
+            d.findChild<QDateEdit *>("birth")->setDate(QDate(1960, 1, 1));
+            d.accept();
+            QVERIFY(d.isVisible()); // already past that age
+            d.findChild<QDateEdit *>("birth")->setDate(QDate(1990, 1, 1));
+            contribution->setValue(12);
+            d.accept();
+        });
+        button(w, "Edit...")->click();
+        const auto item = store.incomeSources()[0].items.at(0);
+        QCOMPARE(item.name, "403(b)");
+        QCOMPARE(item.unit, PayItem::Unit::PercentOfPay);
+        QCOMPARE(item.percent, 12.0);
+        QCOMPARE(store.retirementPlans()[0].retirementAge, 40);
     }
 
     void dialogsValidate()

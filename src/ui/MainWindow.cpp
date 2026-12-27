@@ -4,6 +4,7 @@
 #include "ui/ExpensesPage.h"
 #include "ui/IncomePage.h"
 #include "ui/ReportsPage.h"
+#include "ui/RetirementPage.h"
 #include "ui/UiHelpers.h"
 
 #include <QComboBox>
@@ -61,8 +62,15 @@ MainWindow::MainWindow(Store &store, QWidget *parent)
     next->setArrowType(Qt::RightArrow);
     next->setAccessibleName(tr("Next"));
     m_now = new QPushButton;
+    m_period = new QWidget;
+    auto *period = new QHBoxLayout(m_period);
+    period->setContentsMargins(0, 0, 0, 0);
     for (QWidget *w : std::initializer_list<QWidget *>{previous, m_monthBox, m_yearBox, next, m_now})
-        header->addWidget(w);
+        period->addWidget(w);
+    QSizePolicy keepHeight = m_period->sizePolicy(); // so pages without it don't shift up
+    keepHeight.setRetainSizeWhenHidden(true);
+    m_period->setSizePolicy(keepHeight);
+    header->addWidget(m_period);
     right->addLayout(header);
 
     m_pages = new QStackedWidget;
@@ -71,6 +79,7 @@ MainWindow::MainWindow(Store &store, QWidget *parent)
     addPage(tr("Expenses"), new ExpensesPage(store));
     addPage(tr("Income"), new IncomePage(store));
     addPage(tr("Reports"), new ReportsPage(store));
+    addPage(tr("Retirement"), new RetirementPage(store));
 
     connect(previous, &QToolButton::clicked, this, [this] { step(-1); });
     connect(next, &QToolButton::clicked, this, [this] { step(1); });
@@ -111,6 +120,7 @@ void MainWindow::refresh()
     const QSignalBlocker blockMonth(m_monthBox), blockYear(m_yearBox);
     m_monthBox->setCurrentIndex(m_month.month() - 1);
     m_yearBox->setValue(m_month.year());
+    m_period->setVisible(page->usesPeriod());
     m_monthBox->setVisible(!page->usesYear());
     m_now->setText(page->usesYear() ? tr("This year") : tr("This month"));
     m_title->setText(m_nav->currentItem()->text());

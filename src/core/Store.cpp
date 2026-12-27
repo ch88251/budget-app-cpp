@@ -9,7 +9,7 @@
 
 namespace {
 
-constexpr int kSchemaVersion = 4;
+constexpr int kSchemaVersion = 5;
 
 const char *const kVersion1[] = {
     R"(CREATE TABLE income_sources (
@@ -113,6 +113,20 @@ const char *const kVersion3[] = {
 // Adds subcategories.
 const char *const kVersion4[] = {
     "ALTER TABLE categories ADD COLUMN parent_id INTEGER REFERENCES categories(id) ON DELETE SET NULL",
+};
+
+// Adds 401(k) plans. A match_rate of NULL means no company match.
+const char *const kVersion5[] = {
+    R"(CREATE TABLE retirement_plans (
+        source_id INTEGER PRIMARY KEY REFERENCES income_sources(id) ON DELETE CASCADE,
+        birth_month TEXT NOT NULL,
+        retirement_age INTEGER NOT NULL,
+        balance INTEGER NOT NULL CHECK (balance >= 0),
+        balance_month TEXT NOT NULL,
+        match_rate REAL CHECK (match_rate >= 0),
+        match_limit REAL CHECK (match_limit >= 0),
+        yearly_return REAL NOT NULL,
+        yearly_raise REAL NOT NULL))",
 };
 
 // Category::fullName() for a category c joined to its parent p.
@@ -238,7 +252,11 @@ void Store::migrate()
             for (const char *sql : kVersion3)
                 run(QString::fromUtf8(sql));
         }
-        for (const char *sql : kVersion4)
+        if (version < 4) {
+            for (const char *sql : kVersion4)
+                run(QString::fromUtf8(sql));
+        }
+        for (const char *sql : kVersion5)
             run(QString::fromUtf8(sql));
         run(QStringLiteral("PRAGMA user_version = %1").arg(kSchemaVersion));
     });
@@ -349,6 +367,43 @@ Id Store::saveIncomeSource(const IncomeSource &s)
 void Store::deleteIncomeSource(Id id)
 {
     run(QStringLiteral("DELETE FROM income_sources WHERE id = ?"), {id});
+}
+
+std::vector<RetirementPlan> Store::retirementPlans() const
+{
+    std::vector<RetirementPlan> plans;
+    auto q = run(QStringLiteral(
+        "SELECT source_id, birth_month, retirement_age, balance, balance_month, match_rate, match_limit, "
+        "yearly_return, yearly_raise FROM retirement_plans ORDER BY source_id"));
+    while (q.next()) {
+        RetirementPlan p;
+        p.sourceId = q.value(0).toLongLong();
+        p.birth = Month::parse(q.value(1).toString());
+        p.retirementAge = q.value(2).toInt();
+        p.balance = q.value(3).toLongLong();
+        p.balanceMonth = Month::parse(q.value(4).toString());
+        if (!q.value(5).isNull())
+            p.match = EmployerMatch{q.value(5).toDouble(), q.value(6).toDouble()};
+        p.yearlyReturn = q.value(7).toDouble();
+        p.yearlyRaise = q.value(8).toDouble();
+        plans.push_back(p);
+    }
+    return plans;
+}
+
+void Store::saveRetirementPlan(const RetirementPlan &p)
+{
+    if (p.retirement() <= p.balanceMonth)
+        throw StoreError(QStringLiteral("The retirement age has to be after the month of the balance."));
+    run(QStringLiteral("INSERT OR REPLACE INTO retirement_plans VALUES (?,?,?,?,?,?,?,?,?)"),
+        {p.sourceId, p.birth.key(), p.retirementAge, qlonglong(p.balance), p.balanceMonth.key(),
+         p.match ? QVariant(p.match->rate) : QVariant(), p.match ? QVariant(p.match->limit) : QVariant(),
+         p.yearlyReturn, p.yearlyRaise});
+}
+
+void Store::deleteRetirementPlan(Id sourceId)
+{
+    run(QStringLiteral("DELETE FROM retirement_plans WHERE source_id = ?"), {sourceId});
 }
 
 TaxSettings Store::taxSettings(int year) const
